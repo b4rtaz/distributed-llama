@@ -1,0 +1,23 @@
+name: converter-tests
+on:
+  pull_request:
+    paths: ['converter/**', '.github/workflows/converter-tests.yml']
+  push:
+    paths: ['converter/**', '.github/workflows/converter-tests.yml']
+jobs:
+  converter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          pip install numpy safetensors sentencepiece
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Syntax check
+        run: python -m py_compile converter/*.py
+      - name: Writer tests
+        working-directory: converter
+        run: python base-model-converter-test.py
