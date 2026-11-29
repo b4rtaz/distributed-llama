@@ -1,8 +1,13 @@
 import sys
+import struct
 import time
+import numpy as np
 import torch
 base = __import__('base-model-converter')
 writeQuantizedQ40Tensor = base.writeQuantizedQ40Tensor
+writeQuantizedQ80Tensor = base.writeQuantizedQ80Tensor
+writeF16Tensor = base.writeF16Tensor
+writeF32Tensor = base.writeF32Tensor
 
 TEMP_FILE_NAME = 'writer-test.temp'
 
@@ -23,6 +28,70 @@ def testWriteQuantizedQ40Tensor():
     assert contentBase64 == EXPECTED_OUTPUT, f'Received: {contentBase64}'
     print('✅ writeQuantizedQ40Tensor')
 
+def referenceQ40(x):
+    x = x.to(torch.float32).numpy().astype(np.float32)
+    groups = x.reshape(-1, 32)
+    gmax = np.max(groups, axis=1)
+    gmin = np.min(groups, axis=1)
+    deltas = np.divide(np.where(-gmin > gmax, gmin, gmax), -8)
+    deltas16 = deltas.astype(np.float16)
+    ids = np.where(deltas != 0, 1.0 / deltas, 0)
+    groups = np.clip(np.add(groups * ids[:, np.newaxis], 8.5), 0, 15).astype(int)
+    combined = (groups[:, :16] & 0xF) | ((groups[:, 16:] & 0xF) << 4)
+    out = b''
+    for i in range(len(groups)):
+        out += struct.pack('e16B', deltas16[i], *combined[i])
+    return out
+
+def referenceQ80(x):
+    x = x.to(torch.float32).numpy().astype(np.float32)
+    groups = x.reshape(-1, 32)
+    gmax = np.max(groups, axis=1)
+    gmin = np.min(groups, axis=1)
+    deltas = np.where(-gmin > gmax, -gmin, gmax) / ((1 << 7) - 1)
+    deltas16 = deltas.astype(np.float16)
+    ids = np.where(deltas != 0, 1.0 / deltas, 0)
+    groups8 = np.round(groups * ids[:, np.newaxis]).astype(np.int8)
+    out = b''
+    for i in range(len(groups8)):
+        out += struct.pack('e32b', deltas16[i], *groups8[i])
+    return out
+
+def writeToBytes(writer, tensor):
+    with open(TEMP_FILE_NAME, 'wb') as file:
+        n = writer(file, tensor)
+    with open(TEMP_FILE_NAME, 'rb') as file:
+        data = file.read()
+    assert n == len(data), f'Returned byte count {n} != file size {len(data)}'
+    return data
+
+def buildCases():
+    torch.manual_seed(seed=2)
+    mixed = torch.randn(64 * 32)
+    mixed[:32 * 8] = 0
+    return {
+        'randn': torch.randn(256 * 32),
+        'zero_blocks': mixed,
+        'large': torch.randn(128 * 32) * 1000,
+        'small': torch.randn(128 * 32) * 1e-6,
+        'bf16': torch.randn(128 * 32).to(torch.bfloat16),
+    }
+
+def testQuantizedWritersMatchReference():
+    for name, tensor in buildCases().items():
+        assert writeToBytes(writeQuantizedQ40Tensor, tensor) == referenceQ40(tensor), f'Q40 mismatch: {name}'
+        assert writeToBytes(writeQuantizedQ80Tensor, tensor) == referenceQ80(tensor), f'Q80 mismatch: {name}'
+    print('✅ Q40/Q80 writers match reference')
+
+def testFloatWritersMatchReference():
+    torch.manual_seed(seed=3)
+    tensor = torch.randn(1000)
+    f32 = tensor.numpy().astype(np.float32)
+    f16 = tensor.to(torch.float16).numpy().astype(np.float16)
+    assert writeToBytes(writeF32Tensor, tensor) == struct.pack(f'{len(f32)}f', *f32), 'F32 mismatch'
+    assert writeToBytes(writeF16Tensor, tensor) == struct.pack(f'{len(f16)}e', *f16), 'F16 mismatch'
+    print('✅ F16/F32 writers match reference')
+
 def runWriteQuantizedQ40TensorBenchmark():
     tensor = torch.randn(8192, 4096)
     t0 = time.time()
@@ -33,4 +102,6 @@ def runWriteQuantizedQ40TensorBenchmark():
 
 if __name__ == '__main__':
     testWriteQuantizedQ40Tensor()
+    testQuantizedWritersMatchReference()
+    testFloatWritersMatchReference()
     runWriteQuantizedQ40TensorBenchmark()
