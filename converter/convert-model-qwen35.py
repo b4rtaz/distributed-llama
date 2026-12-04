@@ -161,11 +161,14 @@ class Qwen35ModelPlan(base.BaseModelPlan):
             'linear_value_head_dim': int(config.get('linear_value_head_dim', 128)),
             'linear_n_key_heads': int(config.get('linear_num_key_heads', 16)),
             'linear_n_value_heads': int(config.get('linear_num_value_heads', 32)),
-            'n_experts': nExperts,
-            'n_active_experts': nActiveExperts,
-            'moe_hidden_dim': moeHiddenDim,
-            'shared_moe_hidden_dim': sharedMoeHiddenDim,
         }
+        if self.archType == ArchType.QWEN35_MOE:
+            self.header.update({
+                'n_experts': nExperts,
+                'n_active_experts': nActiveExperts,
+                'moe_hidden_dim': moeHiddenDim,
+                'shared_moe_hidden_dim': sharedMoeHiddenDim,
+            })
 
     def __validateLayerTypes(self):
         nLayers = self.header['n_layers']
