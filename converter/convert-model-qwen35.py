@@ -6,6 +6,7 @@ base = __import__('base-model-converter')
 class ArchType:
     QWEN35 = 0xABCE01
     QWEN35_STARTLUX_INSTANT = 0xABCE02
+    QWEN35_MOE = 0xABCE03
 
 
 HEADER_MAGIC = 0xA00ABCE
@@ -30,25 +31,42 @@ HEADER_KEYS = {
     'linear_value_head_dim': 17,
     'linear_n_key_heads': 18,
     'linear_n_value_heads': 19,
+    'n_experts': 20,
+    'n_active_experts': 21,
+    'moe_hidden_dim': 22,
+    'shared_moe_hidden_dim': 23,
 }
 
 
 def resolveArchitecture(folderPath, config):
     architectures = config.get('architectures', [])
     promptAttention = config.get('jev_prompt_attention')
-    isQwen35Architecture = ('Qwen3_5ForConditionalGeneration' in architectures or
+    modelTypes = {
+        config.get('model_type'),
+        config.get('text_config', {}).get('model_type'),
+    }
+    isQwen35Architecture = (
+        'Qwen3_5ForConditionalGeneration' in architectures or
         'Qwen3_5ForCausalLM' in architectures or
-        config.get('model_type') == 'qwen3_5_text')
-    isQwen35 = isQwen35Architecture and promptAttention != 'bidirectional'
-    if isQwen35:
-        return ArchType.QWEN35
-
-    isStartLuxInstant = isQwen35Architecture and promptAttention == 'bidirectional'
-    if isStartLuxInstant:
+        'Qwen3_5MoeForConditionalGeneration' in architectures or
+        'Qwen3_5MoeForCausalLM' in architectures or
+        modelTypes.intersection({'qwen3_5_text', 'qwen3_5_moe', 'qwen3_5_moe_text'})
+    )
+    isMoE = (
+        'Qwen3_5MoeForConditionalGeneration' in architectures or
+        'Qwen3_5MoeForCausalLM' in architectures or
+        modelTypes.intersection({'qwen3_5_moe', 'qwen3_5_moe_text'})
+    )
+    if isQwen35Architecture and promptAttention == 'bidirectional':
         decisionConfigPath = os.path.join(folderPath, 'decision_config.json')
         if not os.path.exists(decisionConfigPath):
             raise Exception('A bidirectional StartLux model requires decision_config.json')
+        if isMoE:
+            raise Exception('Bidirectional Qwen3.5 MoE models are not supported')
         return ArchType.QWEN35_STARTLUX_INSTANT
+
+    if isQwen35Architecture:
+        return ArchType.QWEN35_MOE if isMoE else ArchType.QWEN35
 
     raise Exception(f'Unsupported Qwen3.5 architecture: {architectures}')
 
@@ -69,6 +87,18 @@ def splitFullAttentionQProj(part: int, nHeads: int, headDim: int, dim: int):
 def splitConv(start: int, end: int):
     def transform(tensor):
         return tensor[start:end, 0, :].contiguous()
+    return transform
+
+
+def splitExpertRows(expertIndex: int, start: int, end: int):
+    def transform(tensor):
+        return tensor[expertIndex, start:end, :].contiguous()
+    return transform
+
+
+def splitExpertDown(expertIndex: int):
+    def transform(tensor):
+        return tensor[expertIndex, :, :].contiguous()
     return transform
 
 
@@ -97,11 +127,24 @@ class Qwen35ModelPlan(base.BaseModelPlan):
         if rotaryDim <= 0 or rotaryDim > headDim or rotaryDim % 2 != 0:
             raise Exception(f'Invalid rotary dimension: {rotaryDim}')
 
+        nExperts = int(config.get('num_experts', 0))
+        nActiveExperts = int(config.get('num_experts_per_tok', 0))
+        moeHiddenDim = int(config.get('moe_intermediate_size', 0))
+        sharedMoeHiddenDim = int(config.get('shared_expert_intermediate_size', moeHiddenDim))
+        hiddenDim = int(config.get('intermediate_size', 0))
+        if self.archType == ArchType.QWEN35_MOE:
+            if nExperts <= 0 or nActiveExperts <= 0 or moeHiddenDim <= 0:
+                raise Exception('Qwen3.5 MoE config is missing expert dimensions')
+            if sharedMoeHiddenDim <= 0:
+                raise Exception('Qwen3.5 MoE config is missing shared expert dimensions')
+        elif hiddenDim <= 0:
+            raise Exception('Qwen3.5 dense config is missing intermediate_size')
+
         self.header = {
             'version': 0,
             'arch_type': self.archType,
             'dim': int(config['hidden_size']),
-            'hidden_dim': int(config['intermediate_size']),
+            'hidden_dim': hiddenDim,
             'n_layers': int(config['num_hidden_layers']),
             'n_heads': int(config['num_attention_heads']),
             'n_kv_heads': int(config['num_key_value_heads']),
@@ -118,6 +161,10 @@ class Qwen35ModelPlan(base.BaseModelPlan):
             'linear_value_head_dim': int(config.get('linear_value_head_dim', 128)),
             'linear_n_key_heads': int(config.get('linear_num_key_heads', 16)),
             'linear_n_value_heads': int(config.get('linear_num_value_heads', 32)),
+            'n_experts': nExperts,
+            'n_active_experts': nActiveExperts,
+            'moe_hidden_dim': moeHiddenDim,
+            'shared_moe_hidden_dim': sharedMoeHiddenDim,
         }
 
     def __validateLayerTypes(self):
@@ -153,6 +200,7 @@ class Qwen35ModelPlan(base.BaseModelPlan):
         linearValueDim = h['linear_n_value_heads'] * h['linear_value_head_dim']
         linearQkvDim = linearKeyDim * 2 + linearValueDim
         convKernel = h['linear_conv_kernel_dim']
+        isMoE = self.archType == ArchType.QWEN35_MOE
 
         self.addTensor('embedding', base.FloatType.F32, f'{prefix}.embed_tokens.weight',
             (h['vocab_size'], dim))
@@ -205,9 +253,44 @@ class Qwen35ModelPlan(base.BaseModelPlan):
                 self.addTensor('block_matmul_wo', wt, f'{layer}.linear_attn.out_proj.weight',
                     (dim, linearValueDim))
 
-            self.addTensor('block_matmul_w1', wt, f'{layer}.mlp.gate_proj.weight', (hiddenDim, dim))
-            self.addTensor('block_matmul_w2', wt, f'{layer}.mlp.down_proj.weight', (dim, hiddenDim))
-            self.addTensor('block_matmul_w3', wt, f'{layer}.mlp.up_proj.weight', (hiddenDim, dim))
+            if isMoE:
+                gateUp = f'{layer}.mlp.experts.gate_up_proj'
+                down = f'{layer}.mlp.experts.down_proj'
+                self.addTensor('block_moe_gate', base.FloatType.F32,
+                    f'{layer}.mlp.gate.weight', (h['n_experts'], dim))
+                for expertIndex in range(h['n_experts']):
+                    self.addTensor('block_matmul_w1', wt, gateUp,
+                        (h['n_experts'], h['moe_hidden_dim'] * 2, dim),
+                        (h['moe_hidden_dim'], dim),
+                        splitExpertRows(expertIndex, 0, h['moe_hidden_dim']))
+                    self.addTensor('block_matmul_w3', wt, gateUp,
+                        (h['n_experts'], h['moe_hidden_dim'] * 2, dim),
+                        (h['moe_hidden_dim'], dim),
+                        splitExpertRows(expertIndex, h['moe_hidden_dim'], h['moe_hidden_dim'] * 2))
+                    self.addTensor('block_matmul_w2', wt, down,
+                        (h['n_experts'], dim, h['moe_hidden_dim']),
+                        (dim, h['moe_hidden_dim']),
+                        splitExpertDown(expertIndex))
+
+                self.addTensor('block_matmul_shared_w1', wt,
+                    f'{layer}.mlp.shared_expert.gate_proj.weight',
+                    (h['shared_moe_hidden_dim'], dim))
+                self.addTensor('block_matmul_shared_w3', wt,
+                    f'{layer}.mlp.shared_expert.up_proj.weight',
+                    (h['shared_moe_hidden_dim'], dim))
+                self.addTensor('block_matmul_shared_w2', wt,
+                    f'{layer}.mlp.shared_expert.down_proj.weight',
+                    (dim, h['shared_moe_hidden_dim']))
+                self.addTensor('block_moe_shared_gate', base.FloatType.F32,
+                    f'{layer}.mlp.shared_expert_gate.weight', (1, dim))
+            else:
+                self.addTensor('block_matmul_w1', wt, f'{layer}.mlp.gate_proj.weight',
+                    (hiddenDim, dim))
+                self.addTensor('block_matmul_w2', wt, f'{layer}.mlp.down_proj.weight',
+                    (dim, hiddenDim))
+                self.addTensor('block_matmul_w3', wt, f'{layer}.mlp.up_proj.weight',
+                    (hiddenDim, dim))
+
             self.addTensor('block_norm_0', base.FloatType.F32,
                 f'{layer}.input_layernorm.weight', (dim,))
             self.addTensor('block_norm_1', base.FloatType.F32,
@@ -219,4 +302,4 @@ class Qwen35ModelPlan(base.BaseModelPlan):
 
 
 if __name__ == '__main__':
-    base.runConverter(Qwen35ModelPlan, 'Qwen3.5 Hugging Face', 'qwen35_9b')
+    base.runConverter(Qwen35ModelPlan, 'Qwen3.5/Qwen3.6 Hugging Face text model', 'qwen35_9b')
