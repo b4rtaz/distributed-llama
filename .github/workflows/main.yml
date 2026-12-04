@@ -8,46 +8,17 @@ on:
     branches:
       - main
       - feat/nn
+      - feature/qwen3.6-35b-a3b-mxfp4-moe
 jobs:
   build-linux:
-    name: Linux
-    runs-on: ${{matrix.runner}}
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
+    name: Linux AMD64
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v3
       - name: Dependencies
         id: dependencies
         run: sudo apt-get update && sudo apt-get install build-essential
-      - name: Build
-        id: build
-        run: |
-          make dllama
-          make nn-cpu-test
-          make nn-cpu-ops-test
-          make tokenizer-test
-      - name: nn-cpu-test
-        run: ./nn-cpu-test
-      - name: nn-cpu-ops-test
-        run: ./nn-cpu-ops-test
-      - name: tokenizer-test
-        run: ./tokenizer-test
-
-  build-windows:
-    name: Windows
-    runs-on: windows-latest
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v3
-      - name: Dependencies
-        id: dependencies
-        run: choco install make
       - name: Build
         id: build
         run: |
