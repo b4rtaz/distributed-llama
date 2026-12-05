@@ -7,6 +7,8 @@
 typedef HANDLE PthreadHandler;
 typedef DWORD PthreadResult;
 typedef DWORD (WINAPI *PthreadFunc)(void *);
+typedef DWORD PthreadResult;
+#define PTHREAD_CALL WINAPI
 
 static int pthread_create(PthreadHandler *out, void *unused, PthreadFunc func, void *arg) {
     (void) unused;
@@ -27,12 +29,18 @@ static int pthread_join(PthreadHandler thread, void *unused) {
     CloseHandle(thread);
     return 0;
 }
+
+static int pthread_detach(PthreadHandler thread) {
+    return CloseHandle(thread) ? 0 : EINVAL;
+}
 #else
 #include <pthread.h>
 
 typedef pthread_t PthreadHandler;
 typedef void* PthreadResult;
 typedef void* (*PthreadFunc)(void *);
+typedef void* PthreadResult;
+#define PTHREAD_CALL
 
 #endif
 

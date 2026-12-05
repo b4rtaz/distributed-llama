@@ -1,6 +1,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
 #include <vector>
 #include <string>
@@ -158,6 +159,7 @@ private:
     EosDetector *eosDetector;
     ChatTemplateGenerator *templateGenerator;
     NaiveCache naiveCache;
+    std::mutex inferenceMutex;
 
 public:
     ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator) {
@@ -171,6 +173,7 @@ public:
     }
 
     void complete(HttpRequest& request) {
+        std::lock_guard<std::mutex> lock(inferenceMutex);
         InferenceParams params = parseRequest(request);
 
         pos_t startPos = 0;
@@ -364,7 +367,8 @@ static void server(AppInferenceContext *context) {
         }
     };
 
-    runHttpServer(context->args->host, context->args->port, routes);
+    HttpServer server(context->args->host, context->args->port, routes);
+    server.run();
 }
 
 #ifdef _WIN32

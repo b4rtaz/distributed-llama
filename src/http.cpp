@@ -1,11 +1,10 @@
-#include "http.hpp"
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <vector>
+#include <thread>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -16,7 +15,7 @@
 #include <unistd.h>
 #endif
 
-#include "nn/nn-network.hpp"
+#include "http.hpp"
 
 HttpRequestException::HttpRequestException(const std::string &message)
     : std::runtime_error(message) {}
@@ -73,18 +72,20 @@ static std::vector<char> readHttpRequest(int socket) {
     std::istringstream headerStream(headerData);
     std::string line;
     ssize_t contentLength = 0;
-    while (std::getline(headerStream, line) && line != "\r" && line != "\n") {
+    while (std::getline(headerStream, line) && !line.empty() && line != "\r") {
         size_t pos = line.find(':');
         if (pos == std::string::npos)
             continue;
 
         std::string key = line.substr(0, pos);
-        std::string value = line.substr(pos + 2);
+        std::string value = line.substr(pos + 1);
         if (key == "Content-Length") {
             try {
                 contentLength = std::stoi(value);
             } catch (const std::invalid_argument&) {
                 throw HttpRequestException("Bad Content-Length header - not a number");
+            } catch (const std::out_of_range&) {
+                throw HttpRequestException("Bad Content-Length header - out of range");
             }
             break;
         }
@@ -125,13 +126,13 @@ static HttpRequest parseRequest(int socket) {
     requestLine >> method >> request.path;
     request.method = parseMethod(method);
 
-    while (std::getline(input, line) && line != "\r") {
+    while (std::getline(input, line) && !line.empty() && line != "\r") {
         size_t pos = line.find(':');
         if (pos == std::string::npos)
             continue;
 
         std::string key = line.substr(0, pos);
-        std::string value = line.substr(pos + 2);
+        std::string value = line.substr(pos + 1);
         value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) {
             return std::isspace(c) || !std::isprint(c);
         }), value.end());
@@ -236,19 +237,67 @@ void HttpRequest::writeStreamEndChunk() {
     writeSocket(socket, endChunk, strlen(endChunk));
 }
 
-void runHttpServer(const char *host, int port, const std::vector<Route> &routes) {
+static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
+    HttpWorker *worker = (HttpWorker *)arg;
+
+    try {
+        HttpRequest request = parseRequest(worker->socket.fd);
+        printf("🔷 %s %s\n", request.getMethod().c_str(), request.path.c_str());
+        resolveRoute(request, worker->server->routes);
+    } catch (const NnTransferSocketException &e) {
+        printf("Socket error: %d %s\n", e.code, e.what());
+    } catch (const HttpRequestException &e) {
+        printf("HTTP request error: %s\n", e.what());
+    } catch (const NnExecutorException &e) {
+        printf("Executor error: %s\n", e.what());
+        worker->accept->interrupt();
+    }
+
+    destroySocket(worker->socket.release());
+    worker->done.store(true);
+    return 0;
+}
+
+bool HttpServer::cleanup() {
+    for (auto it = workers.begin(); it != workers.end();) {
+        if ((*it)->done.load()) {
+            it = workers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return workers.empty();
+}
+
+void HttpServer::run() {
     NnSocket serverSocket(createServerSocket(host, port));
+    NnAccept accept(serverSocket.fd);
 
     while (true) {
+        cleanup();
+
+        NnSocket socket;
         try {
-            NnSocket clientSocket(acceptSocket(serverSocket.fd));
-            HttpRequest request = parseRequest(clientSocket.fd);
-            printf("🔷 %s %s\n", request.getMethod().c_str(), request.path.c_str());
-            resolveRoute(request, routes);
-        } catch (const NnTransferSocketException &e) {
-            printf("Socket error: %d %s\n", e.code, e.what());
-        } catch (const HttpRequestException &e) {
-            printf("HTTP request error: %s\n", e.what());
+            int s = accept.accept();
+            if (s >= 0)
+                socket.assign(s);
+        } catch (const std::runtime_error &e) {
+            printf("Socket error: %s\n", e.what());
         }
+        if (socket.fd < 0) {
+            while (!cleanup())
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            throw NnConnectionSocketException("Server failed");
+        }
+        HttpWorker *worker = new HttpWorker(socket, &accept, this);
+        workers.push_back(std::unique_ptr<HttpWorker>(worker));
+
+        int result = pthread_create(&worker->handler, nullptr, handleHttpRequest, (void *)worker);
+        if (result != 0) {
+            worker->done.store(true);
+            continue;
+        }
+
+        pthread_detach(worker->handler);
     }
 }

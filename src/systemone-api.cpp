@@ -3,12 +3,13 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
-#include <csignal>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -499,6 +500,7 @@ private:
     AppCliArgs *args;
     Qwen35LlmHeader *header;
     const char *modelName;
+    std::mutex inferenceMutex;
 
 public:
     explicit System1Api(AppInferenceContext *context)
@@ -511,6 +513,7 @@ public:
     }
 
     void decide(HttpRequest &request) {
+        std::lock_guard<std::mutex> lock(inferenceMutex);
         const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
         try {
             const System1Request parsed = parseSystem1Request(request.body);
@@ -542,8 +545,6 @@ public:
             request.writeJson(output.dump());
         } catch (const System1RequestException &e) {
             writeError(request, 422, e.what(), e.field);
-        } catch (const std::exception &e) {
-            writeError(request, 500, e.what(), "server");
         }
     }
 
@@ -844,10 +845,12 @@ static float configTemperature(const System1Json &temperatures, const char *type
     return value;
 }
 
-static System1DecisionConfig loadDecisionConfig(const std::string &path) {
-    std::ifstream file(path.c_str());
+static System1DecisionConfig loadDecisionConfig(const char *path) {
+    if (path == nullptr)
+        throw std::runtime_error("Decision config path is not set");
+    std::ifstream file(path);
     if (!file)
-        throw std::runtime_error("Cannot open decision config: " + path);
+        throw std::runtime_error("Cannot open decision config: " + std::string(path));
     System1Json root;
     file >> root;
     if (root.value("format", std::string()) != "lodestar-letter-readout-v1")
@@ -915,7 +918,9 @@ static void server(AppInferenceContext *context) {
         {"/v1/health", HttpMethod::METHOD_GET,
             std::bind(&handleHealth, std::placeholders::_1, &api)},
     };
-    runHttpServer(context->args->host, context->args->port, routes);
+
+    HttpServer server(context->args->host, context->args->port, routes);
+    server.run();
 }
 
 static void usage() {
@@ -926,26 +931,36 @@ static void usage() {
 }
 
 int main(int argc, char *argv[]) {
-#ifdef SIGPIPE
-    std::signal(SIGPIPE, SIG_IGN);
-#endif
-    try {
-        AppCliArgs args = AppCliArgs::parse(argc, argv, false, "--decision-config");
-        if (args.help) {
-            usage();
-            return EXIT_SUCCESS;
-        }
-        if (args.extraConfigPath == nullptr)
-            throw std::runtime_error("--decision-config is required");
-        decisionConfig = loadDecisionConfig(args.extraConfigPath);
+    AppCliArgs args = AppCliArgs::parse(argc, argv, false, "--decision-config");
+    if (args.help) {
+        usage();
+        return EXIT_SUCCESS;
+    }
 
-        initQuants();
-        initSockets();
-        runInferenceApp(&args, server);
-        cleanupSockets();
+    initQuants();
+    initSockets();
+
+    try {
+        decisionConfig = loadDecisionConfig(args.extraConfigPath);
     } catch (const std::exception &e) {
-        fprintf(stderr, "Error: %s\n", e.what());
+        fprintf(stderr, "Error loading decision config: %s\n", e.what());
         return EXIT_FAILURE;
     }
+
+    while (true) {
+        try {
+            runInferenceApp(&args, server);
+        } catch (const NnConnectionSocketException &e) {
+            printf("🚨 Connection error: %s\n", e.what());
+        } catch (const NnExecutorException &e) {
+            printf("🚨 Inference error: %s\n", e.what());
+        }
+
+        printf("🔄 Retrying in 3 seconds...\n");
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        args.info = false;
+    }
+
+    cleanupSockets();
     return EXIT_SUCCESS;
 }

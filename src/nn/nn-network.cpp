@@ -7,11 +7,13 @@ typedef SSIZE_T ssize_t;
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <unistd.h>
 #include <netdb.h>  // for getaddrinfo
 #endif
 #include "nn-network.hpp"
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 #include <csignal>
 #include <stdexcept>
@@ -234,15 +236,34 @@ void destroySocket(int serverSocket) {
     #endif
 }
 
-int acceptSocket(int serverSocket) {
+static int acceptSocket(int serverSocket, bool nonBlockingListener) {
     struct sockaddr_in clientAddr;
     socklen_t clientAddrSize = sizeof(clientAddr);
     int clientSocket = ::accept(serverSocket, (struct sockaddr*)&clientAddr, &clientAddrSize);
-    if (clientSocket < 0)
+    if (clientSocket < 0) {
+#ifdef _WIN32
+        const int error = WSAGetLastError();
+        if (nonBlockingListener && (error == WSAEWOULDBLOCK || error == WSAEINTR))
+            return -1;
+#else
+        const int error = errno;
+        if (nonBlockingListener && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR))
+            return -1;
+#endif
         throw std::runtime_error("Error accepting connection");
-    setNoDelay(clientSocket);
-    setQuickAck(clientSocket);
-    return clientSocket;
+    }
+
+    NnSocket client(clientSocket);
+    if (nonBlockingListener) {
+#ifdef _WIN32
+        if (WSAEventSelect(client.fd, nullptr, 0) == SOCKET_ERROR)
+            throw NnConnectionSocketException("Error clearing client socket events");
+#endif
+        setNonBlocking(client.fd, false);
+    }
+    setNoDelay(client.fd);
+    setQuickAck(client.fd);
+    return client.release();
 }
 
 void initSockets() {
@@ -275,6 +296,11 @@ NnSocket::NnSocket() {
     this->fd = -1;
 }
 
+NnSocket::NnSocket(NnSocket &&other) : NnSocket() {
+    if (other.fd >= 0)
+        this->fd = other.release();
+}
+
 NnSocket::NnSocket(int fd) : NnSocket() {
     assign(fd);
 }
@@ -297,12 +323,108 @@ int NnSocket::release() {
     return fd;
 }
 
+NnAccept::NnAccept(int socket) : listener(socket), interrupted(false) {
+#ifdef _WIN32
+    stopEvent = WSACreateEvent();
+    acceptEvent = WSACreateEvent();
+    if (stopEvent == WSA_INVALID_EVENT || acceptEvent == WSA_INVALID_EVENT ||
+        WSAEventSelect(listener, acceptEvent, FD_ACCEPT) == SOCKET_ERROR) {
+        if (stopEvent != WSA_INVALID_EVENT)
+            WSACloseEvent(stopEvent);
+        if (acceptEvent != WSA_INVALID_EVENT)
+            WSACloseEvent(acceptEvent);
+        throw NnConnectionSocketException("Error setting up accept events");
+    }
+#else
+    listenerFlags = fcntl(listener, F_GETFL, 0);
+    if (listenerFlags < 0 || pipe(stopPipe) < 0)
+        throw NnConnectionSocketException("Error setting up interruptible accept");
+    if (fcntl(listener, F_SETFL, listenerFlags | O_NONBLOCK) < 0) {
+        close(stopPipe[0]);
+        close(stopPipe[1]);
+        throw NnConnectionSocketException("Error setting listener to non-blocking");
+    }
+#endif
+}
+
+NnAccept::~NnAccept() {
+#ifdef _WIN32
+    if (WSAEventSelect(listener, nullptr, 0) == 0) {
+        u_long mode = 0;
+        ioctlsocket(listener, FIONBIO, &mode);
+    }
+    WSACloseEvent(acceptEvent);
+    WSACloseEvent(stopEvent);
+#else
+    fcntl(listener, F_SETFL, listenerFlags);
+    close(stopPipe[0]);
+    close(stopPipe[1]);
+#endif
+}
+
+int NnAccept::accept() {
+    while (!interrupted.load()) {
+#ifdef _WIN32
+        const WSAEVENT events[] = {stopEvent, acceptEvent};
+        const DWORD ready = WSAWaitForMultipleEvents(2, events, FALSE, WSA_INFINITE, FALSE);
+        if (ready == WSA_WAIT_EVENT_0 || interrupted.load())
+            return -1;
+        if (ready != WSA_WAIT_EVENT_0 + 1)
+            throw NnConnectionSocketException("Error waiting for a connection");
+
+        WSANETWORKEVENTS networkEvents;
+        if (WSAEnumNetworkEvents(listener, acceptEvent, &networkEvents) == SOCKET_ERROR)
+            throw NnConnectionSocketException("Error reading accept events");
+        if (!(networkEvents.lNetworkEvents & FD_ACCEPT))
+            continue;
+        if (networkEvents.iErrorCode[FD_ACCEPT_BIT] != 0)
+            throw NnConnectionSocketException("Error accepting connection");
+#else
+        pollfd events[] = {{stopPipe[0], POLLIN, 0}, {listener, POLLIN, 0}};
+        if (poll(events, 2, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            throw NnConnectionSocketException("Error waiting for a connection");
+        }
+        if ((events[0].revents & POLLIN) || interrupted.load())
+            return -1;
+        if (events[0].revents || (events[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
+            throw NnConnectionSocketException("Error waiting for a connection");
+#endif
+
+        const int client = acceptSocket(listener, true);
+        if (client < 0)
+            continue;
+        if (!interrupted.load())
+            return client;
+        destroySocket(client);
+    }
+    return -1;
+}
+
+void NnAccept::interrupt() {
+    if (interrupted.exchange(true))
+        return;
+#ifdef _WIN32
+    if (!WSASetEvent(stopEvent))
+        throw NnConnectionSocketException("Error signaling accept interruption");
+#else
+    const char signal = 0;
+    ssize_t written;
+    do {
+        written = ::write(stopPipe[1], &signal, sizeof(signal));
+    } while (written < 0 && errno == EINTR);
+    if (written != sizeof(signal))
+        throw NnConnectionSocketException("Error signaling accept interruption");
+#endif
+}
+
 std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     NnSocket socketSocket(createServerSocket(host, port));
 
     NnUint nSockets;
     NnUint nodeIndex;
-    int rootSocketFd = acceptSocket(socketSocket.fd);
+    int rootSocketFd = acceptSocket(socketSocket.fd, false);
     NnSocket rootSocket(rootSocketFd);
     printf("⭕ The root node has connected\n");
 
@@ -345,7 +467,7 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
             printf("⭕ Socket[%d]: connected\n", socketIndex);
         } else {
             printf("⭕ Socket[%d]: wait for %s:%d worker\n", socketIndex, host, port);
-            sockets[socketIndex].assign(acceptSocket(socketSocket.fd));
+            sockets[socketIndex].assign(acceptSocket(socketSocket.fd, false));
             printf("⭕ Socket[%d]: accepted\n", socketIndex);
         }
     }

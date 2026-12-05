@@ -134,7 +134,7 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
     }
 }
 
-static inline void *executorThreadHandler(void *arg) {
+static inline PthreadResult PTHREAD_CALL executorThreadHandler(void *arg) {
     NnExecutorThread *thread = (NnExecutorThread *)arg;
     NnExecutorContext *context = thread->context;
     NnUint nThreads = context->nThreads;
@@ -171,7 +171,7 @@ static inline void *executorThreadHandler(void *arg) {
             );
         }
     }
-    return nullptr;
+    return 0;
 }
 
 void NnExecutor::forward() {

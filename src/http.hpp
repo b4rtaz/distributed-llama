@@ -1,11 +1,13 @@
 #pragma once
 
 #include <functional>
+#include <list>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "nn/pthread.h"
+#include "nn/nn-network.hpp"
 #include "json.hpp"
 
 class HttpRequestException : public std::runtime_error {
@@ -52,4 +54,30 @@ struct Route {
     std::function<void(HttpRequest&)> handler;
 };
 
-void runHttpServer(const char *host, int port, const std::vector<Route> &routes);
+class HttpServer;
+
+class HttpWorker {
+public:
+    NnSocket socket;
+    NnAccept *accept;
+    PthreadHandler handler;
+    HttpServer *server;
+    std::atomic<bool> done;
+
+    HttpWorker(NnSocket &socket, NnAccept *accept, HttpServer *server)
+        : socket(socket.release()), accept(accept), handler(), server(server), done(false) {}
+};
+
+class HttpServer {
+public:
+    char *host;
+    int port;
+    std::list<std::unique_ptr<HttpWorker>> workers;
+    std::vector<Route> routes;
+    std::mutex mutex;
+
+    explicit HttpServer(const char *host, int port, const std::vector<Route> &routes)
+        : host(const_cast<char *>(host)), port(port), routes(routes), workers(), mutex() {}
+    void run();
+    bool cleanup();
+};

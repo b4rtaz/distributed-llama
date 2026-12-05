@@ -1,13 +1,14 @@
 #ifndef NN_NETWORK_H
 #define NN_NETWORK_H
 
+#include <atomic>
+
 #include "nn-executor.hpp"
 
 #define ROOT_SOCKET_INDEX 0
 
 void initSockets();
 void cleanupSockets();
-int acceptSocket(int serverSocket);
 void setReuseAddr(int socket);
 void writeSocket(int socket, const void* data, NnSize size);
 void readSocket(int socket, void* data, NnSize size);
@@ -29,10 +30,30 @@ class NnSocket {
 public:
     int fd;
     NnSocket();
+    NnSocket(NnSocket &&other);
     NnSocket(int fd);
     ~NnSocket();
     void assign(int fd);
     int release();
+};
+
+class NnAccept {
+private:
+    int listener;
+    std::atomic<bool> interrupted;
+#ifdef _WIN32
+    HANDLE stopEvent;
+    HANDLE acceptEvent;
+#else
+    int stopPipe[2];
+    int listenerFlags;
+#endif
+
+public:
+    explicit NnAccept(int socket);
+    ~NnAccept();
+    int accept();
+    void interrupt();
 };
 
 struct NnSocketIo {
