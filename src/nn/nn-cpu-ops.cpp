@@ -87,6 +87,13 @@ static inline float horizontalSum_avx2(const __m256 x) {
     return _mm_cvtss_f32(res);
 }
 
+static inline int32_t horizontalSumI32_avx2(const __m256i values) {
+    __m128i sums = _mm_add_epi32(_mm256_castsi256_si128(values), _mm256_extracti128_si256(values, 1));
+    sums = _mm_add_epi32(sums, _mm_shuffle_epi32(sums, _MM_SHUFFLE(1, 0, 3, 2)));
+    sums = _mm_add_epi32(sums, _mm_shuffle_epi32(sums, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(sums);
+}
+
 static inline float horizontalMax_avx2(__m256 v) {
     __m128 v_low = _mm256_castps256_ps128(v);
     __m128 v_high = _mm256_extractf128_ps(v, 1);
@@ -548,74 +555,70 @@ static void matmul_Q80_Q40_F32(float *output, const NnBlockQ80 *x, const NnBlock
 
         output[di] = vaddvq_f32(sumv0) + vaddvq_f32(sumv1) + vaddvq_f32(sumv2) + vaddvq_f32(sumv3);
     }
-#elif defined(__AVX512F__)
-    for (NnUint i = start; i < end; i++) {
-        float sum = 0.0f;
-        for (NnUint j = 0; j < nBlocks; j++) {
-            const NnBlockQ40 *wb = &w[i * nBlocks + j];
-            const NnBlockQ80 *xb = &x[j];
-            const float s = CONVERT_F16_TO_F32(wb->d) * CONVERT_F16_TO_F32(xb->d);
-
-            __m128i w8 = _mm_loadu_si128((const __m128i*)wb->qs);
-            __m128i v_w0 = _mm_and_si128(w8, _mm_set1_epi8(0x0F));
-            __m128i v_w1 = _mm_srli_epi16(w8, 4);
-            v_w1 = _mm_and_si128(v_w1, _mm_set1_epi8(0x0F));
-            
-            v_w0 = _mm_sub_epi8(v_w0, _mm_set1_epi8(8));
-            v_w1 = _mm_sub_epi8(v_w1, _mm_set1_epi8(8));
-
-            __m256i w8_combined = _mm256_set_m128i(v_w1, v_w0);
-            __m512i w16 = _mm512_cvtepi8_epi16(w8_combined);
-
-            __m256i x8 = _mm256_loadu_si256((const __m256i*)xb->qs);
-            __m512i x16 = _mm512_cvtepi8_epi16(x8);
-
-            __m512i products = _mm512_madd_epi16(w16, x16);
-            sum += _mm512_reduce_add_epi32(products) * s;
+#elif defined(__AVX2__) && defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    constexpr NnUint tileRows = 4;
+    const __m256i nibbleMask = _mm256_set1_epi8(0x0F);
+    const __m256i weightZeroPoint = _mm256_set1_epi8(8);
+    const __m256i zero = _mm256_setzero_si256();
+    const auto computeTile = [&](NnUint firstRow, NnUint rows) {
+        float sums[tileRows] = {};
+        for (NnUint j = 0; j < nBlocks; ++j) {
+            const __m256i activations = _mm256_loadu_si256((const __m256i *)x[j].qs);
+            // Subtract the Q40 zero point once for all rows sharing these activations.
+            const __m256i bias = _mm256_sub_epi32(zero, _mm256_dpbusd_epi32(zero, weightZeroPoint, activations));
+            const float inputScale = CONVERT_F16_TO_F32(x[j].d);
+            __m256i dots[tileRows];
+            float scales[tileRows];
+            for (NnUint row = 0; row < rows; ++row) {
+                const NnBlockQ40 &weight = w[static_cast<NnSize>(firstRow + row) * nBlocks + j];
+                const __m128i packed = _mm_loadu_si128((const __m128i *)weight.qs);
+                const __m256i nibbles = _mm256_set_m128i(_mm_srli_epi16(packed, 4), packed);
+                dots[row] = _mm256_dpbusd_epi32(bias, _mm256_and_si256(nibbles, nibbleMask), activations);
+                scales[row] = CONVERT_F16_TO_F32(weight.d) * inputScale;
+            }
+            if (rows == tileRows) {
+                // Each 128-bit half now reduces to one subtotal for each of the four rows.
+                const __m256i pairs01 = _mm256_hadd_epi32(dots[0], dots[1]);
+                const __m256i pairs23 = _mm256_hadd_epi32(dots[2], dots[3]);
+                const __m256i halves = _mm256_hadd_epi32(pairs01, pairs23);
+                const __m128i totals = _mm_add_epi32(_mm256_castsi256_si128(halves), _mm256_extracti128_si256(halves, 1));
+                int32_t blockSums[tileRows];
+                _mm_storeu_si128((__m128i *)blockSums, totals);
+                for (NnUint row = 0; row < tileRows; ++row)
+                    sums[row] += blockSums[row] * scales[row];
+            } else {
+                sums[0] += horizontalSumI32_avx2(dots[0]) * scales[0];
+            }
         }
-        output[i] = sum;
-    }
+        for (NnUint row = 0; row < rows; ++row)
+            output[firstRow + row] = sums[row];
+    };
+
+    NnUint row = start;
+    for (; end - row >= tileRows; row += tileRows)
+        computeTile(row, tileRows);
+    for (; row < end; ++row)
+        computeTile(row, 1);
 #elif defined(__AVX2__)
+    const __m128i nibbleMask = _mm_set1_epi8(0x0F);
+    const __m128i weightZeroPoint = _mm_set1_epi8(8);
     for (NnUint i = start; i < end; i++) {
         float sum = 0.0f;
         for (NnUint j = 0; j < nBlocks; j++) {
-            const NnBlockQ40 *wb = &w[i * nBlocks + j];
+            const NnBlockQ40 *wb = &w[static_cast<NnSize>(i) * nBlocks + j];
             const NnBlockQ80 *xb = &x[j];
             const float s = CONVERT_F16_TO_F32(wb->d) * CONVERT_F16_TO_F32(xb->d);
 
-            __m128i w_packed = _mm_loadu_si128((const __m128i*)wb->qs);
+            const __m128i packed = _mm_loadu_si128((const __m128i *)wb->qs);
+            const __m128i lo = _mm_sub_epi8(_mm_and_si128(packed, nibbleMask), weightZeroPoint);
+            const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), nibbleMask), weightZeroPoint);
+            const __m256i xLo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)xb->qs));
+            const __m256i xHi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(xb->qs + Q80_BLOCK_SIZE / 2)));
 
-            __m128i w0_low = _mm_and_si128(w_packed, _mm_set1_epi8(0x0F));
-            __m128i w0 = _mm_sub_epi8(w0_low, _mm_set1_epi8(8));
-
-            __m128i w1_high = _mm_srli_epi16(w_packed, 4);
-            w1_high = _mm_and_si128(w1_high, _mm_set1_epi8(0x0F));
-            __m128i w1 = _mm_sub_epi8(w1_high, _mm_set1_epi8(8));
-
-            __m256i w0_16 = _mm256_cvtepi8_epi16(w0);
-            __m256i w1_16 = _mm256_cvtepi8_epi16(w1);
-
-            __m128i i1_8 = _mm_loadu_si128((const __m128i*)xb->qs);
-            __m128i i2_8 = _mm_loadu_si128((const __m128i*)(xb->qs + Q40_BLOCK_SIZE / 2));
-
-            __m256i i1_16 = _mm256_cvtepi8_epi16(i1_8);
-            __m256i i2_16 = _mm256_cvtepi8_epi16(i2_8);
-
-            __m256i prod0 = _mm256_mullo_epi16(w0_16, i1_16);
-            __m256i prod1 = _mm256_mullo_epi16(w1_16, i2_16);
-            __m256i sum_prod = _mm256_add_epi16(prod0, prod1);
-
-            __m256i ones = _mm256_set1_epi16(1);
-            __m256i sum32 = _mm256_madd_epi16(sum_prod, ones);
-
-            __m128i sum_low = _mm256_castsi256_si128(sum32);
-            __m128i sum_high = _mm256_extracti128_si256(sum32, 1);
-            sum_low = _mm_add_epi32(sum_low, sum_high);
-            sum_low = _mm_hadd_epi32(sum_low, sum_low);
-            sum_low = _mm_hadd_epi32(sum_low, sum_low);
-            int32_t block_sum = _mm_extract_epi32(sum_low, 0);
-
-            sum += block_sum * s;
+            const __m256i pairsLo = _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo), xLo);
+            const __m256i pairsHi = _mm256_madd_epi16(_mm256_cvtepi8_epi16(hi), xHi);
+            const int32_t blockSum = horizontalSumI32_avx2(_mm256_add_epi32(pairsLo, pairsHi));
+            sum += blockSum * s;
         }
         output[i] = sum;
     }
