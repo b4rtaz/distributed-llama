@@ -1073,6 +1073,14 @@ static void copy_UNK(NnByte *output, const NnByte *x, NnSize size, const NnUint 
         std::memcpy(&output[start], &x[start], s);
 }
 
+static void copy_blocks(NnByte *output, const NnByte *x, const NnSize size, const NnSize blockSize, const NnUint nThreads, const NnUint threadIndex) {
+    const NnUint nBlocks = size / blockSize;
+    SPLIT_THREADS(start, end, nBlocks, nThreads, threadIndex);
+    const NnSize offset = start * blockSize;
+    const NnSize s = (end - start) * blockSize;
+    if (s != 0u)
+        std::memcpy(&output[offset], &x[offset], s);
+}
 
 static void ropeLlama_F32(float* x, const float *cache, bool isQ, const NnUint pos, const NnRopeSlice *slice, const NnUint nThreads, const NnUint threadIndex) {
     const NnUint dim0Half = (isQ ? slice->qDim0 : slice->kvDim0) / 2;
@@ -1790,24 +1798,24 @@ static void repeatZForward_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint b
     ASSERT_EQ(context->outputSize.floatType, F_Q80);
     const NnSize dimSize = getBytes(F_Q80, context->outputSize.x);
 
-    for (NnUint z = 0u; z < context->outputSize.z; z++) {
-        for (NnUint y = 0u; y < batchSize; y++) {
+    for (NnUint y = 0u; y < batchSize; y++) {
+        NnByte *output0 = context->output[y];
+        quantizeF32toQ80(
+            (float *)context->input[y],
+            (NnBlockQ80 *)output0,
+            context->outputSize.x,
+            nThreads,
+            threadIndex);
+
+        for (NnUint z = 1u; z < context->outputSize.z; z++) {
             NnByte *output = context->output[z * context->outputSize.y + y];
-            if (z == 0u) {
-                quantizeF32toQ80(
-                    (float *)context->input[y],
-                    (NnBlockQ80 *)output,
-                    context->outputSize.x,
-                    nThreads,
-                    threadIndex);
-            } else {
-                copy_UNK(
-                    output,
-                    context->output[y],
-                    dimSize,
-                    nThreads,
-                    threadIndex);
-            }
+            copy_blocks(
+                output,
+                output0,
+                dimSize,
+                sizeof(NnBlockQ80),
+                nThreads,
+                threadIndex);
         }
     }
 }
