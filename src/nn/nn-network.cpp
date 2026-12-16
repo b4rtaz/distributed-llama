@@ -429,9 +429,12 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     printf("⭕ The root node has connected\n");
 
     readSocket(rootSocketFd, &nSockets, sizeof(nSockets));
+    readSocket(rootSocketFd, &nodeIndex, sizeof(nodeIndex));
+    if (nSockets == 0 || nodeIndex >= nSockets)
+        throw NnTransferSocketException(0, "Invalid worker handshake");
+
     NnUint nNodes = nSockets - 1; // nSockets - 1 root node
     printf("⭕ nNodes: %d\n", nNodes);
-    readSocket(rootSocketFd, &nodeIndex, sizeof(nodeIndex));
     printf("⭕ NodeIndex: %d\n", nodeIndex);
 
     std::vector<NnSocket> sockets(nSockets);
