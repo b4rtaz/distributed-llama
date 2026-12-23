@@ -18,3 +18,7 @@ systemone-api
 /dllama-*
 *.exe
 *.spv
+
+*.air
+/nn.metallib
+/nn-metal-lib.inc

@@ -6,6 +6,8 @@
 #include <chrono>
 #if defined(DLLAMA_VULKAN)
     #include "nn/nn-vulkan.hpp"
+#elif defined(DLLAMA_METAL)
+    #include "nn/nn-metal.hpp"
 #endif
 
 const char *getFileName(const char *path) {
@@ -170,7 +172,12 @@ static std::vector<NnExecutorDevice> resolveDevices(AppCliArgs *args, NnNetConfi
     std::vector<NnExecutorDevice> devices;
 
     if (args->gpuIndex >= 0) {
-#if defined(DLLAMA_VULKAN)
+#if defined(DLLAMA_METAL)
+        if (args->nThreads != 1)
+            throw std::invalid_argument("Metal requires --nthreads 1");
+        devices.emplace_back(new NnMetalDevice(args->gpuIndex, netConfig, nodeConfig, netExecution),
+            args->gpuSegmentFrom, args->gpuSegmentTo);
+#elif defined(DLLAMA_VULKAN)
         devices.push_back(NnExecutorDevice(
             new NnVulkanDevice(args->gpuIndex, netConfig, nodeConfig, netExecution),
             args->gpuSegmentFrom,
