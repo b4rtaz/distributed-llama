@@ -57,7 +57,7 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
             printf("⭕ Socket[%d]: connected\n", socketIndex);
         } else {
             auto worker = listener->accept();
-            NnUint remoteIndex = worker->readWorkerIndex(i);
+            NnUint remoteIndex = worker->readWorkerIndex();
             if (remoteIndex >= nodeIndex || sockets[remoteIndex + 1])
                 throw NnConnectionSocketException("Invalid worker index");
             socketIndex = remoteIndex + 1;

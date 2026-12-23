@@ -300,13 +300,6 @@ public:
         return socket;
     }
 
-    void sendWorkerIndex(NnUint index) override { write(&index, sizeof(index)); }
-    NnUint readWorkerIndex(NnUint) override {
-        NnUint index;
-        read(&index, sizeof(index));
-        return index;
-    }
-
     void setNonBlocking(bool enabled) override { nonBlocking = enabled; }
 
     NnSize readSome(void *data, NnSize size) override {

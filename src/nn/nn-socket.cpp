@@ -112,6 +112,16 @@ void NnSocket::write(const void *data, NnSize size) {
         offset += writeSome((const char *)data + offset, std::min<NnSize>(size - offset, MAX_CHUNK_SIZE));
 }
 
+void NnSocket::sendWorkerIndex(NnUint index) {
+    write(&index, sizeof(index));
+}
+
+NnUint NnSocket::readWorkerIndex() {
+    NnUint index;
+    read(&index, sizeof(index));
+    return index;
+}
+
 void NnSocket::readAck() {
     NnUint packet;
     read(&packet, sizeof(packet));

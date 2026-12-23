@@ -27,16 +27,6 @@ class NnRdmaSocket final : public NnSocket {
     }
 
 public:
-    void sendWorkerIndex(NnUint index) override {
-        write(&index, sizeof(index));
-    }
-
-    NnUint readWorkerIndex(NnUint) override {
-        NnUint index;
-        read(&index, sizeof(index));
-        return index;
-    }
-
     ~NnRdmaSocket() override {
         rclose(fd);
     }

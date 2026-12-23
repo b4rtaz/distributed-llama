@@ -54,9 +54,8 @@ public:
     static std::unique_ptr<NnSocket> connect(const char *host, int port);
     virtual std::unique_ptr<NnSocket> accept() = 0;
 
-    // TCP peers use connection order. Transports with explicit ranks override these.
-    virtual void sendWorkerIndex(NnUint) {}
-    virtual NnUint readWorkerIndex(NnUint expected) { return expected; }
+    void sendWorkerIndex(NnUint index);
+    NnUint readWorkerIndex();
 
     virtual void setNonBlocking(bool enabled) = 0;
     // Partial transfers return zero only when the socket would block.
