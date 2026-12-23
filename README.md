@@ -11,10 +11,11 @@ Supports Linux, macOS, and Windows. Optimized for ARM and x86_64 AVX2 CPUs.
 **How to Run**
 - [💻 How to Run on Linux, MacOS or Windows](./docs/HOW_TO_RUN_LINUX_MACOS_WIN.md)
 - [🍓 How to Run on Raspberry Pi](./docs/HOW_TO_RUN_RASPBERRYPI.md)
-- [🧠 How to Run on GPU](./docs/HOW_TO_RUN_GPU.md)
+- [🧠 How to Run on GPU (Metal or Vulkan)](./docs/HOW_TO_RUN_GPU.md)
 - [How to Run with RDMA (experimental)](./docs/HOW_TO_RUN_RDMA.md)
 
 **News**
+- 23 Dec 2026 - Added Metal support for Apple Silicon
 - 23 Dec 2026 - Added RDMA support
 - 10 Nov 2026 - Added support for the System One model
 - 27 Oct 2026 - Introduced the [Diffusion Gemma fork](https://github.com/b4rtaz/distributed-diffusion-llm)
@@ -93,7 +94,8 @@ Inference, Chat, Worker, API
 
 | Argument                     | Description                                                           | Example                             |
 | ---------------------------- | --------------------------------------------------------------------- | ----------------------------------- |
-| `--nthreads <n>`             | Amount of threads. Don't set a higher value than number of CPU cores. | `4`                                 |
+| `--nthreads <n>`             | Number of CPU threads. Use `1` with Metal or Vulkan.                  | `4`                                 |
+| `--gpu-index <n>`            | Select a GPU by index, starting at `0`. Defaults to CPU.              | `0`                                 |
 
 Worker, API
 
