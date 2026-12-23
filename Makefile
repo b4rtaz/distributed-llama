@@ -37,7 +37,21 @@ else
     DELETE_CMD = rm -fv
 endif
 
-.PHONY: clean dllama
+SOCKET_OBJ = nn-socket.o
+ifeq ($(DLLAMA_RDMA),1)
+ifeq ($(DLLAMA_RDMA_VERBS),1)
+$(error Select only one of DLLAMA_RDMA and DLLAMA_RDMA_VERBS)
+endif
+    SOCKET_OBJ = nn-socket-rdma.o
+    SOCKET_FLAGS = -DDLLAMA_RDMA
+    LIBS += -lrdmacm
+else ifeq ($(DLLAMA_RDMA_VERBS),1)
+    SOCKET_OBJ = nn-socket-verbs.o
+    SOCKET_FLAGS = -DDLLAMA_RDMA_VERBS
+    LIBS += -lrdma -lz
+endif
+
+.PHONY: clean dllama dllama-api systemone-api
 
 clean:
 	$(DELETE_CMD) *.o dllama dllama-* socket-benchmark mmap-buffer-* *-test *.exe
@@ -49,6 +63,8 @@ nn-core.o: src/nn/nn-core.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 nn-executor.o: src/nn/nn-executor.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
+$(SOCKET_OBJ): src/nn/nn-socket.cpp
+	$(CXX) $(CXXFLAGS) $(SOCKET_FLAGS) -c $^ -o $@
 nn-network.o: src/nn/nn-network.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 llamafile-sgemm.o: src/nn/llamafile/sgemm.cpp
@@ -90,9 +106,9 @@ http.o: src/http.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 tokenizer-test: src/tokenizer-test.cpp nn-quants.o nn-core.o llamafile-sgemm.o nn-cpu-ops.o tokenizer.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
-dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o ${DEPS}
+dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o $(SOCKET_OBJ) llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
-dllama-api: src/dllama-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o http.o ${DEPS}
+dllama-api: src/dllama-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o $(SOCKET_OBJ) llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
-systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o http.o ${DEPS}
+systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o $(SOCKET_OBJ) llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)

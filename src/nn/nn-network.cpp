@@ -1,435 +1,20 @@
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h> // For inet_addr and other functions
-#include <windows.h>  // For SSIZE_T
-typedef SSIZE_T ssize_t;
-#else
-#include <sys/socket.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <poll.h>
-#include <unistd.h>
-#include <netdb.h>  // for getaddrinfo
-#endif
 #include "nn-network.hpp"
 #include <cassert>
-#include <cerrno>
+#include <cstdio>
 #include <cstring>
-#include <csignal>
-#include <stdexcept>
-#include <vector>
-#include <fcntl.h>
 
-#define SOCKET_LAST_ERRCODE errno
-#define SOCKET_LAST_ERROR strerror(errno)
-
-#define ACK 23571114
-#define MAX_CHUNK_SIZE 4096
 #define MAX_WIRE_STRING 4096
 
-static inline bool isEagainError() {
-    #ifdef _WIN32
-    return WSAGetLastError() == WSAEWOULDBLOCK;
-    #else
-    return SOCKET_LAST_ERRCODE == EAGAIN;
-    #endif
-}
-
-static inline void setNonBlocking(int socket, bool enabled) {
-#ifdef _WIN32
-    u_long mode = enabled ? 1 : 0;
-    if (ioctlsocket(socket, FIONBIO, &mode) != 0) {
-        throw std::runtime_error("Error setting socket to non-blocking");
-    }
-#else
-    int flags = fcntl(socket, F_GETFL, 0);
-    if (enabled) {
-        flags |= O_NONBLOCK;
-    } else {
-        flags = flags & (~O_NONBLOCK);
-    }
-    if (fcntl(socket, F_SETFL, flags) < 0)
-        throw std::runtime_error("Error setting socket to non-blocking");
-#endif
-}
-
-static inline void setNoDelay(int socket) {
-    int flag = 1;
-    if (setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(int)) < 0)
-        throw std::runtime_error("Error setting socket to no-delay");
-}
-
-static inline void setQuickAck(int socket) {
-#ifndef _WIN32
-#ifdef TCP_QUICKACK
-    int value = 1;
-    if (setsockopt(socket, IPPROTO_TCP, TCP_QUICKACK, (char*)&value, sizeof(int)) < 0)
-        throw std::runtime_error("Error setting quick ack");
-#endif
-#endif
-}
-
-void setReuseAddr(int socket) {
-    int opt = 1;
-    #ifdef _WIN32
-    int iresult = setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
-    if (iresult == SOCKET_ERROR) {
-        closesocket(socket);
-        throw std::runtime_error("setsockopt failed: " + std::to_string(WSAGetLastError()));
-    }
-    #else
-    if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        close(socket);
-        throw std::runtime_error("setsockopt failed: " + std::string(strerror(errno)));
-    }
-    #endif
-}
-
-void writeSocket(int socket, const void *data, NnSize size) {
-    while (size > 0) {
-        ssize_t s = send(socket, (const char*)data, size, 0);
-        if (s < 0) {
-            if (isEagainError()) {
-                continue;
-            }
-            throw NnTransferSocketException(0, "Error writing to socket");
-        } else if (s == 0) {
-            throw NnTransferSocketException(0, "Socket closed");
-        }
-        size -= s;
-        data = (const char*)data + s;
-    }
-}
-
-static inline bool tryReadSocket(int socket, void *data, NnSize size, unsigned long maxAttempts) {
-    // maxAttempts = 0 means infinite attempts
-    NnSize s = size;
-    while (s > 0) {
-        ssize_t r = recv(socket, (char*)data, s, 0);
-        if (r < 0) {
-            if (isEagainError()) {
-                if (s == size && maxAttempts > 0) {
-                    maxAttempts--;
-                    if (maxAttempts == 0) {
-                        return false;
-                    }
-                }
-                continue;
-            }
-            throw NnTransferSocketException(0, "Error reading from socket");
-        } else if (r == 0) {
-            throw NnTransferSocketException(0, "Socket closed");
-        }
-        data = (char*)data + r;
-        s -= r;
-    }
-    return true;
-}
-
-void readSocket(int socket, void *data, NnSize size) {
-    if (!tryReadSocket(socket, data, size, 0)) {
-        throw std::runtime_error("Error reading from socket");
-    }
-}
-
-static void readAckPacket(int socket) {
-    NnUint packet;
-    readSocket(socket, &packet, sizeof(packet));
-    if (packet != ACK)
-        throw std::runtime_error("Invalid ack packet");
-}
-
-static void writeAckPacket(int socket) {
-    NnUint packet = ACK;
-    writeSocket(socket, &packet, sizeof(packet));
-}
-
-static inline int connectSocket(char *host, int port) {
-    struct addrinfo hints;
-    struct addrinfo *addr = NULL;
-    std::memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    char portStr[11];
-    snprintf(portStr, sizeof(portStr), "%d", port);
-
-    int addrinfoError = getaddrinfo(host, portStr, &hints, &addr);
-    if (addrinfoError != 0 || addr == NULL) {
-        printf("Cannot resolve target %s (%s)\n", host, gai_strerror(addrinfoError));
-        throw NnConnectionSocketException("Cannot resolve address");
-    }
-
-    int sock = ::socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
-    if (sock < 0)
-        throw std::runtime_error("Cannot create socket");
-
-    int connectResult = ::connect(sock, addr->ai_addr, addr->ai_addrlen);
-    if (connectResult != 0) {
-        printf("Cannot connect to %s:%d (%s)\n", host, port, SOCKET_LAST_ERROR);
-        throw NnConnectionSocketException("Cannot connect");
-    }
-
-    setNoDelay(sock);
-    setQuickAck(sock);
-    return sock;
-}
-
-int createServerSocket(const char *host, const int port) {
-    struct sockaddr_in serverAddr;
-
-    int serverSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (serverSocket < 0)
-        throw std::runtime_error("Cannot create socket");
-    setReuseAddr(serverSocket);
-
-    memset(&serverAddr, 0, sizeof(serverAddr));
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(port);
-    serverAddr.sin_addr.s_addr = inet_addr(host);
-    if (serverAddr.sin_addr.s_addr == INADDR_NONE) {
-        destroySocket(serverSocket);
-        throw std::runtime_error("Invalid bind host");
-    }
-
-    int bindResult;
-    #ifdef _WIN32
-    bindResult = bind(serverSocket, (SOCKADDR*)&serverAddr, sizeof(serverAddr));
-    if (bindResult == SOCKET_ERROR) {
-        int error = WSAGetLastError();
-        closesocket(serverSocket);
-        throw std::runtime_error("Cannot bind port: " + std::to_string(error));
-    }
-    #else
-    bindResult = bind(serverSocket, (struct sockaddr*)&serverAddr, sizeof(serverAddr));
-    if (bindResult < 0) {
-        close(serverSocket);
-        throw std::runtime_error("Cannot bind port: " + std::string(strerror(errno)));
-    }
-    #endif
-
-    int listenResult = listen(serverSocket, SOMAXCONN);
-    if (listenResult != 0) {
-        #ifdef _WIN32
-        closesocket(serverSocket);
-        throw std::runtime_error("Cannot listen on port: " + std::to_string(WSAGetLastError()));
-        #else
-        close(serverSocket);
-        throw std::runtime_error("Cannot listen on port: " + std::string(strerror(errno)));
-        #endif
-    }
-
-    printf("Listening on %s:%d...\n", host, port);
-
-    setNoDelay(serverSocket);
-    setQuickAck(serverSocket);
-    return serverSocket;
-}
-
-void destroySocket(int serverSocket) {
-    shutdown(serverSocket, 2);
-    #ifdef _WIN32
-    closesocket(serverSocket);
-    #else
-    close(serverSocket);
-    #endif
-}
-
-static int acceptSocket(int serverSocket, bool nonBlockingListener) {
-    struct sockaddr_in clientAddr;
-    socklen_t clientAddrSize = sizeof(clientAddr);
-    int clientSocket = ::accept(serverSocket, (struct sockaddr*)&clientAddr, &clientAddrSize);
-    if (clientSocket < 0) {
-#ifdef _WIN32
-        const int error = WSAGetLastError();
-        if (nonBlockingListener && (error == WSAEWOULDBLOCK || error == WSAEINTR))
-            return -1;
-#else
-        const int error = errno;
-        if (nonBlockingListener && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR))
-            return -1;
-#endif
-        throw std::runtime_error("Error accepting connection");
-    }
-
-    NnSocket client(clientSocket);
-    if (nonBlockingListener) {
-#ifdef _WIN32
-        if (WSAEventSelect(client.fd, nullptr, 0) == SOCKET_ERROR)
-            throw NnConnectionSocketException("Error clearing client socket events");
-#endif
-        setNonBlocking(client.fd, false);
-    }
-    setNoDelay(client.fd);
-    setQuickAck(client.fd);
-    return client.release();
-}
-
-void initSockets() {
-#ifdef SIGPIPE
-    std::signal(SIGPIPE, SIG_IGN);
-#endif
-#ifdef _WIN32
-    WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        throw std::runtime_error("WSAStartup failed: " + std::to_string(WSAGetLastError()));
-    }
-#endif
-}
-
-void cleanupSockets() {
-#ifdef _WIN32
-    WSACleanup();
-#endif
-}
-
-NnConnectionSocketException::NnConnectionSocketException(const std::string message)
-    : std::runtime_error(message)
-{}
-
-NnTransferSocketException::NnTransferSocketException(int code, const std::string message)
-    : code(code), std::runtime_error(message)
-{}
-
-NnSocket::NnSocket() {
-    this->fd = -1;
-}
-
-NnSocket::NnSocket(NnSocket &&other) : NnSocket() {
-    if (other.fd >= 0)
-        this->fd = other.release();
-}
-
-NnSocket::NnSocket(int fd) : NnSocket() {
-    assign(fd);
-}
-
-NnSocket::~NnSocket() {
-    if (this->fd >= 0)
-        destroySocket(this->fd);
-}
-
-void NnSocket::assign(int fd) {
-    assert(this->fd == -1);
-    assert(fd >= 0);
-    this->fd = fd;
-}
-
-int NnSocket::release() {
-    assert(this->fd >= 0);
-    int fd = this->fd;
-    this->fd = -1;
-    return fd;
-}
-
-NnAccept::NnAccept(int socket) : listener(socket), interrupted(false) {
-#ifdef _WIN32
-    stopEvent = WSACreateEvent();
-    acceptEvent = WSACreateEvent();
-    if (stopEvent == WSA_INVALID_EVENT || acceptEvent == WSA_INVALID_EVENT ||
-        WSAEventSelect(listener, acceptEvent, FD_ACCEPT) == SOCKET_ERROR) {
-        if (stopEvent != WSA_INVALID_EVENT)
-            WSACloseEvent(stopEvent);
-        if (acceptEvent != WSA_INVALID_EVENT)
-            WSACloseEvent(acceptEvent);
-        throw NnConnectionSocketException("Error setting up accept events");
-    }
-#else
-    listenerFlags = fcntl(listener, F_GETFL, 0);
-    if (listenerFlags < 0 || pipe(stopPipe) < 0)
-        throw NnConnectionSocketException("Error setting up interruptible accept");
-    if (fcntl(listener, F_SETFL, listenerFlags | O_NONBLOCK) < 0) {
-        close(stopPipe[0]);
-        close(stopPipe[1]);
-        throw NnConnectionSocketException("Error setting listener to non-blocking");
-    }
-#endif
-}
-
-NnAccept::~NnAccept() {
-#ifdef _WIN32
-    if (WSAEventSelect(listener, nullptr, 0) == 0) {
-        u_long mode = 0;
-        ioctlsocket(listener, FIONBIO, &mode);
-    }
-    WSACloseEvent(acceptEvent);
-    WSACloseEvent(stopEvent);
-#else
-    fcntl(listener, F_SETFL, listenerFlags);
-    close(stopPipe[0]);
-    close(stopPipe[1]);
-#endif
-}
-
-int NnAccept::accept() {
-    while (!interrupted.load()) {
-#ifdef _WIN32
-        const WSAEVENT events[] = {stopEvent, acceptEvent};
-        const DWORD ready = WSAWaitForMultipleEvents(2, events, FALSE, WSA_INFINITE, FALSE);
-        if (ready == WSA_WAIT_EVENT_0 || interrupted.load())
-            return -1;
-        if (ready != WSA_WAIT_EVENT_0 + 1)
-            throw NnConnectionSocketException("Error waiting for a connection");
-
-        WSANETWORKEVENTS networkEvents;
-        if (WSAEnumNetworkEvents(listener, acceptEvent, &networkEvents) == SOCKET_ERROR)
-            throw NnConnectionSocketException("Error reading accept events");
-        if (!(networkEvents.lNetworkEvents & FD_ACCEPT))
-            continue;
-        if (networkEvents.iErrorCode[FD_ACCEPT_BIT] != 0)
-            throw NnConnectionSocketException("Error accepting connection");
-#else
-        pollfd events[] = {{stopPipe[0], POLLIN, 0}, {listener, POLLIN, 0}};
-        if (poll(events, 2, -1) < 0) {
-            if (errno == EINTR)
-                continue;
-            throw NnConnectionSocketException("Error waiting for a connection");
-        }
-        if ((events[0].revents & POLLIN) || interrupted.load())
-            return -1;
-        if (events[0].revents || (events[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
-            throw NnConnectionSocketException("Error waiting for a connection");
-#endif
-
-        const int client = acceptSocket(listener, true);
-        if (client < 0)
-            continue;
-        if (!interrupted.load())
-            return client;
-        destroySocket(client);
-    }
-    return -1;
-}
-
-void NnAccept::interrupt() {
-    if (interrupted.exchange(true))
-        return;
-#ifdef _WIN32
-    if (!WSASetEvent(stopEvent))
-        throw NnConnectionSocketException("Error signaling accept interruption");
-#else
-    const char signal = 0;
-    ssize_t written;
-    do {
-        written = ::write(stopPipe[1], &signal, sizeof(signal));
-    } while (written < 0 && errno == EINTR);
-    if (written != sizeof(signal))
-        throw NnConnectionSocketException("Error signaling accept interruption");
-#endif
-}
-
 std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
-    NnSocket socketSocket(createServerSocket(host, port));
+    auto listener = NnSocket::serve(host, port);
 
     NnUint nSockets;
     NnUint nodeIndex;
-    int rootSocketFd = acceptSocket(socketSocket.fd, false);
-    NnSocket rootSocket(rootSocketFd);
+    auto root = listener->accept();
     printf("⭕ The root node has connected\n");
 
-    readSocket(rootSocketFd, &nSockets, sizeof(nSockets));
-    readSocket(rootSocketFd, &nodeIndex, sizeof(nodeIndex));
+    root->read(&nSockets, sizeof(nSockets));
+    root->read(&nodeIndex, sizeof(nodeIndex));
     if (nSockets == 0 || nodeIndex >= nSockets)
         throw NnTransferSocketException(0, "Invalid worker handshake");
 
@@ -437,8 +22,8 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     printf("⭕ nNodes: %d\n", nNodes);
     printf("⭕ NodeIndex: %d\n", nodeIndex);
 
-    std::vector<NnSocket> sockets(nSockets);
-    sockets[0].assign(rootSocket.release());
+    std::unique_ptr<NnNetwork> network(new NnNetwork(nSockets));
+    auto &sockets = network->sockets;
 
     printf("⭕ Socket[0]: accepted root node\n");
     std::vector<std::unique_ptr<char[]>> hosts(nNodes);
@@ -446,19 +31,20 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
 
     NnUint hostLen;
     for (NnUint i = 0; i < nNodes; i++) {
-        readSocket(rootSocketFd, &hostLen, sizeof(hostLen));
+        root->read(&hostLen, sizeof(hostLen));
 
         std::unique_ptr<char[]> host(new char[hostLen]);
-        readSocket(rootSocketFd, host.get(), hostLen);
+        root->read(host.get(), hostLen);
         hosts[i] = std::move(host);
 
-        readSocket(rootSocketFd, &ports[i], sizeof(ports[i]));
+        root->read(&ports[i], sizeof(ports[i]));
     }
 
-    writeAckPacket(rootSocketFd);
+    root->writeAck();
 
     // We need to wait here until the root node will send a "root is ready" packet
-    readAckPacket(rootSocketFd);
+    root->readAck();
+    sockets[0] = std::move(root);
 
     for (NnUint i = 0; i < nNodes; i++) {
         char *host = hosts[i].get();
@@ -466,111 +52,93 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
         NnUint socketIndex = i + 1;
         if (i >= nodeIndex) {
             printf("⭕ Socket[%d]: connecting to %s:%d worker\n", socketIndex, host, port);
-            sockets[socketIndex].assign(connectSocket(host, port));
+            sockets[socketIndex] = NnSocket::connect(host, port);
+            sockets[socketIndex]->sendWorkerIndex(nodeIndex);
             printf("⭕ Socket[%d]: connected\n", socketIndex);
         } else {
-            printf("⭕ Socket[%d]: wait for %s:%d worker\n", socketIndex, host, port);
-            sockets[socketIndex].assign(acceptSocket(socketSocket.fd, false));
+            auto worker = listener->accept();
+            NnUint remoteIndex = worker->readWorkerIndex(i);
+            if (remoteIndex >= nodeIndex || sockets[remoteIndex + 1])
+                throw NnConnectionSocketException("Invalid worker index");
+            socketIndex = remoteIndex + 1;
+            sockets[socketIndex] = std::move(worker);
             printf("⭕ Socket[%d]: accepted\n", socketIndex);
         }
     }
 
     printf("⭕ Network is initialized\n");
-    return std::unique_ptr<NnNetwork>(new NnNetwork(&sockets));
+    return network;
 }
 
 std::unique_ptr<NnNetwork> NnNetwork::connect(NnUint nSockets, char **hosts, NnUint *ports) {
     assert(nSockets > 0);
 
-    std::vector<NnSocket> sockets(nSockets);
-    struct sockaddr_in addr;
+    std::unique_ptr<NnNetwork> network(new NnNetwork(nSockets));
+    auto &sockets = network->sockets;
     for (NnUint i = 0; i < nSockets; i++) {
         printf("⭕ Socket[%d]: connecting to %s:%d worker\n", i, hosts[i], ports[i]);
-        int fd = connectSocket(hosts[i], ports[i]);
-        sockets[i].assign(fd);
-        writeSocket(fd, &nSockets, sizeof(nSockets));
-        writeSocket(fd, &i, sizeof(i)); // send node index
+        sockets[i] = NnSocket::connect(hosts[i], ports[i]);
+        NnSocket &socket = *sockets[i];
+        socket.write(&nSockets, sizeof(nSockets));
+        socket.write(&i, sizeof(i)); // send node index
         for (NnUint j = 0; j < nSockets; j++) {
             if (j == i)
                 continue;
             NnUint hostLen = strlen(hosts[j]) + 1;
-            writeSocket(fd, &hostLen, sizeof(hostLen));
-            writeSocket(fd, hosts[j], hostLen);
-            writeSocket(fd, &ports[j], sizeof(ports[j]));
+            socket.write(&hostLen, sizeof(hostLen));
+            socket.write(hosts[j], hostLen);
+            socket.write(&ports[j], sizeof(ports[j]));
         }
-        readAckPacket(fd);
+        socket.readAck();
         printf("⭕ Socket[%d]: connected\n", i);
     }
     for (NnUint i = 0; i < nSockets; i++) {
-        writeAckPacket(sockets[i].fd);
+        sockets[i]->writeAck();
     }
     printf("⭕ Network is initialized\n");
-    return std::unique_ptr<NnNetwork>(new NnNetwork(&sockets));
+    return network;
 }
 
-NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
-    this->nSockets = sockets->size();
-    this->sockets = new int[nSockets];
-    for (NnUint i = 0; i < nSockets; i++)
-        this->sockets[i] = sockets->at(i).release();
-    this->sentBytes = new NnSize[nSockets]();
-    this->recvBytes = new NnSize[nSockets]();
-}
+NnNetwork::NnNetwork(NnUint nSockets)
+    : sockets(nSockets), sentBytes(nSockets), recvBytes(nSockets), nSockets(nSockets)
+{}
 
 NnNetwork::~NnNetwork() {
-    delete[] sentBytes;
-    delete[] recvBytes;
-    for (NnUint i = 0; i < nSockets; i++)
-        destroySocket(sockets[i]);
-    delete[] sockets;
     printf("⭕ Network is closed\n");
 }
 
 void NnNetwork::setTurbo(bool enabled) {
-    for (NnUint i = 0; i < nSockets; i++) {
-        ::setNonBlocking(sockets[i], enabled);
-    }
+    for (NnUint i = 0; i < nSockets; i++)
+        sockets[i]->setNonBlocking(enabled);
 }
 
 void NnNetwork::write(const NnUint socketIndex, const void *data, const NnSize size) {
     assert(socketIndex < nSockets);
 
-    NnByte *current = (NnByte *)data;
-    int s = sockets[socketIndex];
-    for (NnSize chunk = 0; chunk < size; chunk += MAX_CHUNK_SIZE) {
-        NnSize chunkSize = chunk + MAX_CHUNK_SIZE < size ? MAX_CHUNK_SIZE : size - chunk;
-        writeSocket(s, current, chunkSize);
-        current += chunkSize;
-    }
+    sockets[socketIndex]->write(data, size);
     sentBytes[socketIndex] += size;
 }
 
 void NnNetwork::read(const NnUint socketIndex, void *data, const NnSize size) {
     assert(socketIndex < nSockets);
 
-    NnByte *current = (NnByte *)data;
-    int s = sockets[socketIndex];
-    for (NnSize chunk = 0; chunk < size; chunk += MAX_CHUNK_SIZE) {
-        NnSize chunkSize = chunk + MAX_CHUNK_SIZE < size ? MAX_CHUNK_SIZE : size - chunk;
-        readSocket(s, current, chunkSize);
-        current += chunkSize;
-    }
+    sockets[socketIndex]->read(data, size);
     recvBytes[socketIndex] += size;
 }
 
 void NnNetwork::writeAck(const NnUint socketIndex) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
-    writeAckPacket(sockets[socketIndex]);
+    sockets[socketIndex]->writeAck();
 }
 
 void NnNetwork::readAck(const NnUint socketIndex) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
-    readAckPacket(sockets[socketIndex]);
+    sockets[socketIndex]->readAck();
 }
 
 bool NnNetwork::tryReadWithMaxAttempts(NnUint socketIndex, void *data, NnSize size, unsigned long maxAttempts) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
-    if (tryReadSocket(sockets[socketIndex], data, size, maxAttempts)) {
+    if (sockets[socketIndex]->tryRead(data, size, maxAttempts)) {
         recvBytes[socketIndex] += size;
         return true;
     }
@@ -578,35 +146,12 @@ bool NnNetwork::tryReadWithMaxAttempts(NnUint socketIndex, void *data, NnSize si
 }
 
 void NnNetwork::writeMany(NnUint n, NnSocketIo *ios) {
-    bool isWriting;
-    NnSize nBytes = 0;
     for (NnUint i = 0; i < n; i++) {
         NnSocketIo *io = &ios[i];
         assert(io->socketIndex < nSockets);
         sentBytes[io->socketIndex] += io->size;
     }
-    do {
-        isWriting = false;
-        for (NnUint i = 0; i < n; i++) {
-            NnSocketIo *io = &ios[i];
-            if (io->size > 0) {
-                isWriting = true;
-                int socket = sockets[io->socketIndex];
-                ssize_t chunkSize = io->size > MAX_CHUNK_SIZE ? MAX_CHUNK_SIZE : io->size;
-                ssize_t s = send(socket, (const char*)io->data, chunkSize, 0);
-                if (s < 0) {
-                    if (isEagainError()) {
-                        continue;
-                    }
-                    throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
-                } else if (s == 0) {
-                    throw NnTransferSocketException(0, "Socket closed");
-                }
-                io->size -= s;
-                io->data = (char*)io->data + s;
-            }
-        }
-    } while (isWriting);
+    NnSocket::writeMany(sockets, n, ios);
 }
 
 void NnNetwork::writeAll(void *data, NnSize size) {
@@ -621,34 +166,12 @@ void NnNetwork::writeAll(void *data, NnSize size) {
 }
 
 void NnNetwork::readMany(NnUint n, NnSocketIo *ios) {
-    bool isReading;
-    NnSize nBytes = 0;
     for (NnUint i = 0; i < n; i++) {
         NnSocketIo *io = &ios[i];
         assert(io->socketIndex < nSockets);
         recvBytes[io->socketIndex] += io->size;
     }
-    do {
-        isReading = false;
-        for (NnUint i = 0; i < n; i++) {
-            NnSocketIo *io = &ios[i];
-            if (io->size > 0) {
-                isReading = true;
-                int socket = sockets[io->socketIndex];
-                ssize_t r = recv(socket, (char*)io->data, io->size, 0);
-                if (r < 0) {
-                    if (isEagainError()) {
-                        continue;
-                    }
-                    throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
-                } else if (r == 0) {
-                    throw NnTransferSocketException(0, "Socket closed");
-                }
-                io->size -= r;
-                io->data = (char*)io->data + r;
-            }
-        }
-    } while (isReading);
+    NnSocket::readMany(sockets, n, ios);
 }
 
 void NnNetwork::getStats(NnSize *sentBytes, NnSize *recvBytes) {
@@ -668,7 +191,7 @@ void NnNetwork::resetStats() {
     }
 }
 
-static void syncWithRoot(NnNetwork *network, NnByte nodeIndex, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
+static inline void syncWithRoot(NnNetwork *network, NnByte nodeIndex, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
     if (nodeIndex == 0) {
         // root
 
@@ -695,7 +218,7 @@ static void syncWithRoot(NnNetwork *network, NnByte nodeIndex, NnByte *buffer, N
     }
 }
 
-static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
+static inline void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
     bool isWorker = nodeIndex != 0;
     NnUint nSockets = onlyFromWorkerToRoot && isWorker ? 1 : network->nSockets;
     NnUint nSocketsPerThread = nSockets / nThreads + (nSockets % nThreads > threadIndex ? 1 : 0);
@@ -761,13 +284,13 @@ void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUin
     }
 }
 
-static void writeString(NnNetwork *network, NnUint socketIndex, char *str) {
+static inline void writeString(NnNetwork *network, NnUint socketIndex, char *str) {
     NnUint bytes = std::strlen(str) + 1;
     network->write(socketIndex, &bytes, sizeof(NnUint));
     network->write(socketIndex, str, bytes);
 }
 
-static char *readString(NnNetwork *network, NnUint socketIndex) {
+static inline char *readString(NnNetwork *network, NnUint socketIndex) {
     NnUint bytes;
     network->read(socketIndex, &bytes, sizeof(NnUint));
     if (bytes == 0 || bytes > MAX_WIRE_STRING)

@@ -87,3 +87,5 @@ http://10.0.0.1:9999/v1/models
 ```
 
 8. When the API server is running, you can open the web chat in your browser, open [llama-ui.js.org](https://llama-ui.js.org/), go to the settings and set the base URL to: `http://10.0.0.1:9999`. Press the "save" button and start chatting!
+
+For experimental RDMA support, see [How to Run Distributed Llama with RDMA](./HOW_TO_RUN_RDMA.md).

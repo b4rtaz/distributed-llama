@@ -6,16 +6,8 @@
 #include <vector>
 #include <thread>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
-#endif
-
 #include "http.hpp"
+#include "nn/nn-executor.hpp"
 
 HttpRequestException::HttpRequestException(const std::string &message)
     : std::runtime_error(message) {}
@@ -37,16 +29,15 @@ static HttpMethod parseMethod(const std::string &method) {
     return HttpMethod::METHOD_UNKNOWN;
 }
 
-static std::vector<char> readHttpRequest(int socket) {
+static std::vector<char> readHttpRequest(NnTcpSocket &socket) {
     std::string httpRequest;
     char buffer[1024 * 64];
-    ssize_t bytesRead;
 
     // First, read all headers.
     std::string headerData;
     std::string extraReadPastHeader;
     for (;;) {
-        bytesRead = recv(socket, buffer, sizeof(buffer) - 1, 0);
+        NnSize bytesRead = socket.readSome(buffer, sizeof(buffer) - 1);
         if (bytesRead <= 0)
             throw HttpRequestException("Error while reading headers from socket");
         buffer[bytesRead] = '\0';
@@ -71,7 +62,7 @@ static std::vector<char> readHttpRequest(int socket) {
     // Find the Content-Length header to determine the body length.
     std::istringstream headerStream(headerData);
     std::string line;
-    ssize_t contentLength = 0;
+    int contentLength = 0;
     while (std::getline(headerStream, line) && !line.empty() && line != "\r") {
         size_t pos = line.find(':');
         if (pos == std::string::npos)
@@ -98,13 +89,7 @@ static std::vector<char> readHttpRequest(int socket) {
         contentLength -= extraReadPastHeader.size();
 
         std::vector<char> body(contentLength);
-        ssize_t totalRead = 0;
-        while (totalRead < contentLength) {
-            bytesRead = recv(socket, body.data() + totalRead, contentLength - totalRead, 0);
-            if (bytesRead <= 0)
-                throw HttpRequestException("Error while reading body from socket");
-            totalRead += bytesRead;
-        }
+        socket.read(body.data(), body.size());
         if (!body.empty())
             httpRequest.append(body.data(), contentLength);
     }
@@ -112,7 +97,7 @@ static std::vector<char> readHttpRequest(int socket) {
     return std::vector<char>(httpRequest.begin(), httpRequest.end());
 }
 
-static HttpRequest parseRequest(int socket) {
+static HttpRequest parseRequest(NnTcpSocket &socket) {
     HttpRequest request(socket);
     std::vector<char> rawRequest = readHttpRequest(socket);
     std::string data(rawRequest.begin(), rawRequest.end());
@@ -159,7 +144,7 @@ static void resolveRoute(HttpRequest &request, const std::vector<Route> &routes)
     request.writeNotFound();
 }
 
-HttpRequest::HttpRequest(int socket) : socket(socket), method(HttpMethod::METHOD_UNKNOWN) {}
+HttpRequest::HttpRequest(NnTcpSocket &socket) : socket(socket), method(HttpMethod::METHOD_UNKNOWN) {}
 
 std::string HttpRequest::getMethod() const {
     if (method == HttpMethod::METHOD_GET) return "GET";
@@ -179,7 +164,7 @@ void HttpRequest::writeCors() {
         << "Connection: close\r\n"
         << "\r\n";
     std::string data = buffer.str();
-    writeSocket(socket, data.c_str(), data.size());
+    socket.write(data.c_str(), data.size());
 }
 
 void HttpRequest::writeNotFound() {
@@ -190,7 +175,7 @@ void HttpRequest::writeNotFound() {
         << "\r\n"
         << "Not Found";
     std::string data = buffer.str();
-    writeSocket(socket, data.c_str(), data.size());
+    socket.write(data.c_str(), data.size());
 }
 
 static const char *httpStatusText(int status) {
@@ -211,7 +196,7 @@ void HttpRequest::writeJson(const std::string &json, int status) {
         << "Connection: close\r\n"
         << "Content-Length: " << json.length() << "\r\n\r\n" << json;
     std::string data = buffer.str();
-    writeSocket(socket, data.c_str(), data.size());
+    socket.write(data.c_str(), data.size());
 }
 
 void HttpRequest::writeStreamStartChunk() {
@@ -222,26 +207,26 @@ void HttpRequest::writeStreamStartChunk() {
         << "Connection: close\r\n"
         << "Transfer-Encoding: chunked\r\n\r\n";
     std::string data = buffer.str();
-    writeSocket(socket, data.c_str(), data.size());
+    socket.write(data.c_str(), data.size());
 }
 
 void HttpRequest::writeStreamChunk(const std::string &data) {
     std::ostringstream buffer;
     buffer << std::hex << data.size() << "\r\n" << data << "\r\n";
     std::string chunk = buffer.str();
-    writeSocket(socket, chunk.c_str(), chunk.size());
+    socket.write(chunk.c_str(), chunk.size());
 }
 
 void HttpRequest::writeStreamEndChunk() {
     const char *endChunk = "0000\r\n\r\n";
-    writeSocket(socket, endChunk, strlen(endChunk));
+    socket.write(endChunk, strlen(endChunk));
 }
 
 static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
     HttpWorker *worker = (HttpWorker *)arg;
 
     try {
-        HttpRequest request = parseRequest(worker->socket.fd);
+        HttpRequest request = parseRequest(*worker->socket);
         printf("🔷 %s %s\n", request.getMethod().c_str(), request.path.c_str());
         resolveRoute(request, worker->server->routes);
     } catch (const NnTransferSocketException &e) {
@@ -253,7 +238,7 @@ static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
         worker->accept->interrupt();
     }
 
-    destroySocket(worker->socket.release());
+    worker->socket.reset();
     worker->done.store(true);
     return 0;
 }
@@ -270,26 +255,24 @@ bool HttpServer::cleanup() {
 }
 
 void HttpServer::run() {
-    NnSocket serverSocket(createServerSocket(host, port));
-    NnAccept accept(serverSocket.fd);
+    auto serverSocket = NnTcpSocket::serve(host, port);
+    NnTcpAcceptor accept(*serverSocket);
 
     while (true) {
         cleanup();
 
-        NnSocket socket;
+        std::unique_ptr<NnTcpSocket> socket;
         try {
-            int s = accept.accept();
-            if (s >= 0)
-                socket.assign(s);
+            socket = accept.accept();
         } catch (const std::runtime_error &e) {
             printf("Socket error: %s\n", e.what());
         }
-        if (socket.fd < 0) {
+        if (!socket) {
             while (!cleanup())
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             throw NnConnectionSocketException("Server failed");
         }
-        HttpWorker *worker = new HttpWorker(socket, &accept, this);
+        HttpWorker *worker = new HttpWorker(std::move(socket), &accept, this);
         workers.push_back(std::unique_ptr<HttpWorker>(worker));
 
         int result = pthread_create(&worker->handler, nullptr, handleHttpRequest, (void *)worker);

@@ -2,12 +2,15 @@
 
 #include <functional>
 #include <list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "nn/pthread.h"
-#include "nn/nn-network.hpp"
+#include "nn/nn-socket.hpp"
 #include "json.hpp"
 
 class HttpRequestException : public std::runtime_error {
@@ -28,7 +31,7 @@ enum class HttpMethod {
 
 class HttpRequest {
 private:
-    int socket;
+    NnTcpSocket &socket;
 
 public:
     std::string path;
@@ -37,7 +40,7 @@ public:
     nlohmann::json parsedJson;
     HttpMethod method;
 
-    explicit HttpRequest(int socket);
+    explicit HttpRequest(NnTcpSocket &socket);
 
     std::string getMethod() const;
     void writeCors();
@@ -58,14 +61,14 @@ class HttpServer;
 
 class HttpWorker {
 public:
-    NnSocket socket;
-    NnAccept *accept;
+    std::unique_ptr<NnTcpSocket> socket;
+    NnTcpAcceptor *accept;
     PthreadHandler handler;
     HttpServer *server;
     std::atomic<bool> done;
 
-    HttpWorker(NnSocket &socket, NnAccept *accept, HttpServer *server)
-        : socket(socket.release()), accept(accept), handler(), server(server), done(false) {}
+    HttpWorker(std::unique_ptr<NnTcpSocket> socket, NnTcpAcceptor *accept, HttpServer *server)
+        : socket(std::move(socket)), accept(accept), handler(), server(server), done(false) {}
 };
 
 class HttpServer {

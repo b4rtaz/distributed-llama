@@ -1,72 +1,18 @@
 #ifndef NN_NETWORK_H
 #define NN_NETWORK_H
 
-#include <atomic>
-
 #include "nn-executor.hpp"
+#include "nn-socket.hpp"
 
 #define ROOT_SOCKET_INDEX 0
 
-void initSockets();
-void cleanupSockets();
-void setReuseAddr(int socket);
-void writeSocket(int socket, const void* data, NnSize size);
-void readSocket(int socket, void* data, NnSize size);
-int createServerSocket(const char *host, const int port);
-void destroySocket(int serverSocket);
-
-class NnConnectionSocketException : public std::runtime_error {
-public:
-    NnConnectionSocketException(const std::string message);
-};
-
-class NnTransferSocketException : public std::runtime_error {
-public:
-    int code;
-    NnTransferSocketException(int code, const std::string message);
-};
-
-class NnSocket {
-public:
-    int fd;
-    NnSocket();
-    NnSocket(NnSocket &&other);
-    NnSocket(int fd);
-    ~NnSocket();
-    void assign(int fd);
-    int release();
-};
-
-class NnAccept {
-private:
-    int listener;
-    std::atomic<bool> interrupted;
-#ifdef _WIN32
-    HANDLE stopEvent;
-    HANDLE acceptEvent;
-#else
-    int stopPipe[2];
-    int listenerFlags;
-#endif
-
-public:
-    explicit NnAccept(int socket);
-    ~NnAccept();
-    int accept();
-    void interrupt();
-};
-
-struct NnSocketIo {
-    NnUint socketIndex;
-    const void *data;
-    NnSize size;
-};
-
 class NnNetwork {
 private:
-    int *sockets;
-    NnSize *sentBytes;
-    NnSize *recvBytes;
+    NnSocket::List sockets;
+    std::vector<NnSize> sentBytes;
+    std::vector<NnSize> recvBytes;
+
+    explicit NnNetwork(NnUint nSockets);
 
 public:
     static std::unique_ptr<NnNetwork> serve(const char *host, const int port);
@@ -74,7 +20,6 @@ public:
 
     NnUint nSockets;
 
-    NnNetwork(std::vector<NnSocket> *sockets);
     ~NnNetwork();
 
     void setTurbo(bool enabled);
