@@ -30,7 +30,7 @@ struct BlockQ80 {
 
 struct BlockQ40 {
     float16_t d;
-    uint8_t qs[Q80_Q40_BLOCK_SIZE / 2];
+    uint16_t qs[Q80_Q40_BLOCK_SIZE / 4];
 };
 
 layout(binding = 0) readonly buffer inputBuffer { BlockQ80 x[]; };
@@ -67,41 +67,40 @@ void main() {
 
     vec4 xTemp[Q80_Q40_BLOCK_SIZE / 4];
 
-    for (uint dt = 0; dt < TILE_SIZE_D; dt++) {
-        sums[threadIndex * TILE_SIZE_D + dt] = 0.0f;
-    }
+    float partial[TILE_SIZE_D];
+    [[unroll]] for (uint dt = 0; dt < TILE_SIZE_D; dt++)
+        partial[dt] = 0.0f;
 
     [[unroll]] for (uint it = 0; it < TILE_SIZE_X; it++) {
         const uint xi = inputOffset + threadIndex + it * N_THREADS;
         const float xScale = float(x[xi].d);
+        float bias = 0.0f;
         [[unroll]] for (uint j = 0; j < Q80_Q40_BLOCK_SIZE / 4; j++) {
-            xTemp[j] = vec4(
+            const vec4 v = vec4(
                 x[xi].qs[j * 2],
                 x[xi].qs[j * 2 + Q80_Q40_BLOCK_SIZE / 2],
                 x[xi].qs[j * 2 + 1],
                 x[xi].qs[j * 2 + 1 + Q80_Q40_BLOCK_SIZE / 2]
             );
+            // Subtract the Q40 zero point once for all output rows. Scale the
+            // inputs by exact powers of two so each nibble can stay in place.
+            bias += dot(v, vec4(-8.0f));
+            xTemp[j] = v * vec4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
         }
 
         [[unroll]] for (uint dt = 0; dt < TILE_SIZE_D; dt++) {
             const uint wi = expertOffset + (d + dt) * inputSizeX + threadIndex + it * N_THREADS;
-            const BlockQ40 wBlock = weight[wi];
-
-            float s = 0.0f;
+            float s = bias;
             [[unroll]] for (uint j = 0; j < Q80_Q40_BLOCK_SIZE / 4; j++) {
-                uint w0 = wBlock.qs[j * 2];
-                uint w1 = wBlock.qs[j * 2 + 1];
-                s += dot(xTemp[j], vec4(
-                    int(w0 & 0xFu) - 8,
-                    int(w0 >> 4) - 8,
-                    int(w1 & 0xFu) - 8,
-                    int(w1 >> 4) - 8
-                ));
+                const uint w = weight[wi].qs[j];
+                s += dot(xTemp[j], vec4(uvec4(w) & uvec4(0xFu, 0xF0u, 0xF00u, 0xF000u)));
             }
-            sums[threadIndex * TILE_SIZE_D + dt] += s * xScale * wBlock.d;
+            partial[dt] += s * xScale * weight[wi].d;
         }
     }
 
+    [[unroll]] for (uint dt = 0; dt < TILE_SIZE_D; dt++)
+        sums[threadIndex * TILE_SIZE_D + dt] = partial[dt];
     barrier();
 
     const uint outputOffset = infos[b].outputOffset; // Hoisting fix for Raspberry PI
