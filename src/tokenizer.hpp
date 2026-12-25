@@ -90,6 +90,7 @@ public:
     ~Sampler();
     int sample(float *logits);
     void setTemp(float temp);
+    void setTopP(float topp);
     void setSeed(unsigned long long rngSeed);
 };
 
