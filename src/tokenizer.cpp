@@ -543,6 +543,10 @@ void Sampler::setTemp(float temp) {
     this->temperature = temp;
 }
 
+void Sampler::setTopP(float topp) {
+    this->topp = topp;
+}
+
 void Sampler::setSeed(unsigned long long seed) {
     this->rngState = seed;
 }

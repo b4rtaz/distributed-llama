@@ -323,6 +323,8 @@ private:
         } catch (const nlohmann::json::exception &e) {
             throw HttpRequestException(e.what());
         }
+        sampler->setTemp(params.temperature);
+        sampler->setTopP(params.top_p);
         sampler->setSeed(params.seed);
         if (!params.tools.empty()) {
             std::string prompt = tryBuildToolsSystemPrompt(params.tools, params.tool_choice);
