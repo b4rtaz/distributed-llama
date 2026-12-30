@@ -19,20 +19,25 @@ typedef unsigned int pos_t;
 
 using json = nlohmann::json;
 
-void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, const bool stop){
+// The model can generate invalid UTF-8, which must not prevent sending the reply.
+static std::string dumpReply(const json &reply) {
+    return reply.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, const char *finishReason){
     ChunkChoice choice;
-    if (stop) {
-        choice.finish_reason = "stop";
+    if (finishReason != nullptr) {
+        choice.finish_reason = finishReason;
     } else {
         choice.delta = ChatMessageDelta("assistant", delta);
     }
     ChatCompletionChunk chunk = ChatCompletionChunk(choice);
 
     std::ostringstream buffer;
-    buffer << "data: " << ((json)chunk).dump() << "\r\n\r\n";
+    buffer << "data: " << dumpReply(chunk) << "\r\n\r\n";
     request.writeStreamChunk(buffer.str());
 
-    if (stop) {
+    if (finishReason != nullptr) {
         request.writeStreamChunk("data: [DONE]\r\n\r\n");
         request.writeStreamEndChunk();
     }
@@ -197,6 +202,9 @@ public:
         int *promptTokens = promptTokensPtr.get();
         bool isStart = startPos == 0;
         tokenizer->encode((char*)inputPrompt.content, promptTokens, &nPromptTokens, isStart, true);
+        // The template skips roles it does not support, so nothing may be left to evaluate.
+        if (nPromptTokens < 2)
+            throw HttpRequestException("The messages produced an empty prompt");
 
         pos_t promptEndPos = startPos + nPromptTokens - 1;
         if (promptEndPos > header->seqLen)
@@ -216,7 +224,7 @@ public:
             request.writeStreamStartChunk();
         if (inputPrompt.publicPrompt != nullptr) {
             if (params.stream)
-                writeChatCompletionChunk(request, inputPrompt.publicPrompt, false);
+                writeChatCompletionChunk(request, inputPrompt.publicPrompt, nullptr);
             buffer += inputPrompt.publicPrompt;
         }
 
@@ -250,6 +258,7 @@ public:
         tokenizer->resetDecoder();
         eosDetector->reset();
 
+        const char *finishReason = "length";
         for (; pos < maxPredPos;) {
             inference->setPosition(pos);
             inference->setToken(0, token);
@@ -270,13 +279,16 @@ public:
                 if (delta != nullptr) {
                     std::string deltaStr(delta);
                     if (params.stream)
-                        writeChatCompletionChunk(request, deltaStr, false);
+                        writeChatCompletionChunk(request, deltaStr, nullptr);
                     buffer += deltaStr;
                 }
                 eosDetector->reset();
             }
             pos++;
-            if (eosType == EOS) break;
+            if (eosType == EOS) {
+                finishReason = "stop";
+                break;
+            }
         }
 
         ChatMessage reply("assistant", buffer);
@@ -287,9 +299,10 @@ public:
         }
 
         if (params.stream) {
-            writeChatCompletionChunk(request, "", true);
+            writeChatCompletionChunk(request, "", finishReason);
         } else {
             Choice choice(reply);
+            choice.finish_reason = finishReason;
 
             if (!params.tools.empty()) {
                 std::vector<ToolCall> parsedToolCalls;
@@ -304,7 +317,7 @@ public:
             int nCompletionTokens = pos - promptEndPos;
             ChatUsage usage(nPromptTokens, nCompletionTokens, nPromptTokens + nCompletionTokens);
             ChatCompletion completion(choice, usage);
-            std::string chatJson = ((json)completion).dump();
+            std::string chatJson = dumpReply(completion);
             request.writeJson(chatJson);
         }
         printf("🔶\n");
@@ -313,6 +326,10 @@ public:
 
 private:
     InferenceParams parseRequest(HttpRequest& request) {
+        const json &body = request.parsedJson;
+        if (!body.is_object() || !body.contains("messages") || !body["messages"].is_array() || body["messages"].empty())
+            throw HttpRequestException("The request body must contain a non-empty \"messages\" array");
+
         InferenceParams params;
         try {
             params = parseInferenceParams(

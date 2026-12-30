@@ -80,9 +80,9 @@ struct Choice {
     ChatMessage message;
     std::string finish_reason;
 
-    Choice() : finish_reason("") {}
-    Choice(ChatMessage &message_) : message(message_), finish_reason("") {}
-    Choice(const std::string &reason_) : finish_reason(reason_) {}
+    Choice() : index(0), finish_reason("") {}
+    Choice(ChatMessage &message_) : index(0), message(message_), finish_reason("") {}
+    Choice(const std::string &reason_) : index(0), finish_reason(reason_) {}
 };
 
 struct ChatCompletionChunk {
@@ -270,7 +270,7 @@ std::vector<ChatMessage> parseChatMessages(json &json){
 
     for (const auto& item : json) {
         ChatMessage msg;
-        msg.role = item["role"].template get<std::string>();
+        msg.role = item.at("role").template get<std::string>();
         if (item.contains("content") && !item["content"].is_null())
             msg.content = normalizeMessageContent(item["content"]);
         if (item.contains("tool_call_id"))
@@ -420,9 +420,9 @@ std::string normalizeToolArguments(const json &args) {
 
 ToolCall parseToolCallJson(const json &callItem, size_t index) {
     ToolCall call;
-    if (callItem.contains("id"))
+    if (callItem.contains("id") && callItem["id"].is_string())
         call.id = callItem["id"].template get<std::string>();
-    if (callItem.contains("type"))
+    if (callItem.contains("type") && callItem["type"].is_string())
         call.type = callItem["type"].template get<std::string>();
     if (callItem.contains("function")) {
         const auto &fn = callItem["function"];
