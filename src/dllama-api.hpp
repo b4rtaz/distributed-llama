@@ -420,9 +420,9 @@ std::string normalizeToolArguments(const json &args) {
 
 ToolCall parseToolCallJson(const json &callItem, size_t index) {
     ToolCall call;
-    if (callItem.contains("id"))
+    if (callItem.contains("id") && callItem["id"].is_string())
         call.id = callItem["id"].template get<std::string>();
-    if (callItem.contains("type"))
+    if (callItem.contains("type") && callItem["type"].is_string())
         call.type = callItem["type"].template get<std::string>();
     if (callItem.contains("function")) {
         const auto &fn = callItem["function"];

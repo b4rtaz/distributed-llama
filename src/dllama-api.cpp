@@ -19,6 +19,11 @@ typedef unsigned int pos_t;
 
 using json = nlohmann::json;
 
+// The model can generate invalid UTF-8, which must not prevent sending the reply.
+static std::string dumpReply(const json &reply) {
+    return reply.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, const char *finishReason){
     ChunkChoice choice;
     if (finishReason != nullptr) {
@@ -29,7 +34,7 @@ void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, co
     ChatCompletionChunk chunk = ChatCompletionChunk(choice);
 
     std::ostringstream buffer;
-    buffer << "data: " << ((json)chunk).dump() << "\r\n\r\n";
+    buffer << "data: " << dumpReply(chunk) << "\r\n\r\n";
     request.writeStreamChunk(buffer.str());
 
     if (finishReason != nullptr) {
@@ -312,7 +317,7 @@ public:
             int nCompletionTokens = pos - promptEndPos;
             ChatUsage usage(nPromptTokens, nCompletionTokens, nPromptTokens + nCompletionTokens);
             ChatCompletion completion(choice, usage);
-            std::string chatJson = ((json)completion).dump();
+            std::string chatJson = dumpReply(completion);
             request.writeJson(chatJson);
         }
         printf("🔶\n");
