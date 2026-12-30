@@ -19,10 +19,10 @@ typedef unsigned int pos_t;
 
 using json = nlohmann::json;
 
-void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, const bool stop){
+void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, const char *finishReason){
     ChunkChoice choice;
-    if (stop) {
-        choice.finish_reason = "stop";
+    if (finishReason != nullptr) {
+        choice.finish_reason = finishReason;
     } else {
         choice.delta = ChatMessageDelta("assistant", delta);
     }
@@ -32,7 +32,7 @@ void writeChatCompletionChunk(HttpRequest &request, const std::string &delta, co
     buffer << "data: " << ((json)chunk).dump() << "\r\n\r\n";
     request.writeStreamChunk(buffer.str());
 
-    if (stop) {
+    if (finishReason != nullptr) {
         request.writeStreamChunk("data: [DONE]\r\n\r\n");
         request.writeStreamEndChunk();
     }
@@ -219,7 +219,7 @@ public:
             request.writeStreamStartChunk();
         if (inputPrompt.publicPrompt != nullptr) {
             if (params.stream)
-                writeChatCompletionChunk(request, inputPrompt.publicPrompt, false);
+                writeChatCompletionChunk(request, inputPrompt.publicPrompt, nullptr);
             buffer += inputPrompt.publicPrompt;
         }
 
@@ -253,6 +253,7 @@ public:
         tokenizer->resetDecoder();
         eosDetector->reset();
 
+        const char *finishReason = "length";
         for (; pos < maxPredPos;) {
             inference->setPosition(pos);
             inference->setToken(0, token);
@@ -273,13 +274,16 @@ public:
                 if (delta != nullptr) {
                     std::string deltaStr(delta);
                     if (params.stream)
-                        writeChatCompletionChunk(request, deltaStr, false);
+                        writeChatCompletionChunk(request, deltaStr, nullptr);
                     buffer += deltaStr;
                 }
                 eosDetector->reset();
             }
             pos++;
-            if (eosType == EOS) break;
+            if (eosType == EOS) {
+                finishReason = "stop";
+                break;
+            }
         }
 
         ChatMessage reply("assistant", buffer);
@@ -290,9 +294,10 @@ public:
         }
 
         if (params.stream) {
-            writeChatCompletionChunk(request, "", true);
+            writeChatCompletionChunk(request, "", finishReason);
         } else {
             Choice choice(reply);
+            choice.finish_reason = finishReason;
 
             if (!params.tools.empty()) {
                 std::vector<ToolCall> parsedToolCalls;

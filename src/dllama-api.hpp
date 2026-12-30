@@ -80,9 +80,9 @@ struct Choice {
     ChatMessage message;
     std::string finish_reason;
 
-    Choice() : finish_reason("") {}
-    Choice(ChatMessage &message_) : message(message_), finish_reason("") {}
-    Choice(const std::string &reason_) : finish_reason(reason_) {}
+    Choice() : index(0), finish_reason("") {}
+    Choice(ChatMessage &message_) : index(0), message(message_), finish_reason("") {}
+    Choice(const std::string &reason_) : index(0), finish_reason(reason_) {}
 };
 
 struct ChatCompletionChunk {
