@@ -29,6 +29,13 @@ static HttpMethod parseMethod(const std::string &method) {
     return HttpMethod::METHOD_UNKNOWN;
 }
 
+static std::string toLowerCase(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return text;
+}
+
 static std::vector<char> readHttpRequest(NnTcpSocket &socket) {
     std::string httpRequest;
     char buffer[1024 * 64];
@@ -70,7 +77,8 @@ static std::vector<char> readHttpRequest(NnTcpSocket &socket) {
 
         std::string key = line.substr(0, pos);
         std::string value = line.substr(pos + 1);
-        if (key == "Content-Length") {
+        // Header names are case-insensitive, some clients send them in lowercase.
+        if (toLowerCase(key) == "content-length") {
             try {
                 contentLength = std::stoi(value);
             } catch (const std::invalid_argument&) {
@@ -222,6 +230,18 @@ void HttpRequest::writeStreamEndChunk() {
     socket.write(endChunk, strlen(endChunk));
 }
 
+static void writeBadRequest(NnTcpSocket &socket, const std::string &message) {
+    try {
+        const nlohmann::json error = {{"message", message}, {"type", "invalid_request_error"}};
+        // The message may quote raw bytes of the request, so replace invalid UTF-8.
+        const std::string body = nlohmann::json{{"error", error}}.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace);
+        HttpRequest(socket).writeJson(body, 400);
+    } catch (const NnTransferSocketException &e) {
+        printf("Socket error: %d %s\n", e.code, e.what());
+    }
+}
+
 static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
     HttpWorker *worker = (HttpWorker *)arg;
 
@@ -233,9 +253,13 @@ static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
         printf("Socket error: %d %s\n", e.code, e.what());
     } catch (const HttpRequestException &e) {
         printf("HTTP request error: %s\n", e.what());
+        writeBadRequest(*worker->socket, e.what());
     } catch (const NnExecutorException &e) {
         printf("Executor error: %s\n", e.what());
         worker->accept->interrupt();
+    } catch (const std::exception &e) {
+        // A failed request must not take down the server.
+        printf("🚨 Request error: %s\n", e.what());
     }
 
     worker->socket.reset();
