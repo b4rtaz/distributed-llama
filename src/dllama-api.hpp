@@ -270,7 +270,7 @@ std::vector<ChatMessage> parseChatMessages(json &json){
 
     for (const auto& item : json) {
         ChatMessage msg;
-        msg.role = item["role"].template get<std::string>();
+        msg.role = item.at("role").template get<std::string>();
         if (item.contains("content") && !item["content"].is_null())
             msg.content = normalizeMessageContent(item["content"]);
         if (item.contains("tool_call_id"))

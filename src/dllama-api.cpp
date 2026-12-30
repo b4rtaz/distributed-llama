@@ -197,6 +197,9 @@ public:
         int *promptTokens = promptTokensPtr.get();
         bool isStart = startPos == 0;
         tokenizer->encode((char*)inputPrompt.content, promptTokens, &nPromptTokens, isStart, true);
+        // The template skips roles it does not support, so nothing may be left to evaluate.
+        if (nPromptTokens < 2)
+            throw HttpRequestException("The messages produced an empty prompt");
 
         pos_t promptEndPos = startPos + nPromptTokens - 1;
         if (promptEndPos > header->seqLen)
@@ -313,6 +316,10 @@ public:
 
 private:
     InferenceParams parseRequest(HttpRequest& request) {
+        const json &body = request.parsedJson;
+        if (!body.is_object() || !body.contains("messages") || !body["messages"].is_array() || body["messages"].empty())
+            throw HttpRequestException("The request body must contain a non-empty \"messages\" array");
+
         InferenceParams params;
         try {
             params = parseInferenceParams(
